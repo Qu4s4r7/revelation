@@ -1,0 +1,1844 @@
+pub mod hyprland;
+
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use smithay_client_toolkit::{
+    compositor::{CompositorHandler, CompositorState, Region},
+    delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_pointer,
+    delegate_registry, delegate_seat, delegate_shm,
+    output::{OutputHandler, OutputState},
+    reexports::client::{
+        Connection, Dispatch, QueueHandle,
+        globals::registry_queue_init,
+        protocol::{wl_callback, wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
+    },
+    registry::{ProvidesRegistryState, RegistryState},
+    registry_handlers,
+    seat::{
+        Capability, SeatHandler, SeatState,
+        keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers},
+        pointer::{PointerEvent, PointerEventKind, PointerHandler},
+    },
+    shell::{
+        WaylandSurface,
+        wlr_layer::{
+            Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
+            LayerSurfaceConfigure,
+        },
+    },
+    shm::{Shm, ShmHandler, slot::SlotPool},
+};
+
+use tiny_skia::Pixmap;
+
+use crate::config;
+use crate::runtime::{MenuRequest, PopupCfg, Runtime, WindowCfg, WindowRequest, WindowSpec};
+use crate::services::battery::BatteryService;
+use crate::services::network::NetworkService;
+use crate::ui::{self, DrawCtx, Hit};
+
+const BTN_LEFT: u32 = 0x110;
+const BTN_RIGHT: u32 = 0x111;
+
+type Rect4 = (f32, f32, f32, f32);
+
+/// Resultado del dibujo de una superficie.
+struct PaintResult {
+    hits: Vec<Hit>,
+    text_fields: Vec<ui::TextFieldHit>,
+    scroll_areas: Vec<ui::ScrollHit>,
+}
+
+impl PaintResult {
+    fn empty() -> Self {
+        Self {
+            hits: Vec::new(),
+            text_fields: Vec::new(),
+            scroll_areas: Vec::new(),
+        }
+    }
+}
+
+/// Una ventana dibujada con el árbol de componentes.
+struct Win {
+    layer: LayerSurface,
+    width: u32,
+    height: u32,
+    content_height: u32,
+    hits: Vec<Hit>,
+    text_fields: Vec<ui::TextFieldHit>,
+    scroll_areas: Vec<ui::ScrollHit>,
+    focused_text: Option<String>,
+    hover: Option<usize>,
+    pressed: Option<usize>,
+    pressed_button: Option<u32>,
+    clicked_button: Option<u32>,
+    pointer_position: Option<(f64, f64)>,
+}
+
+impl Win {
+    fn new(layer: LayerSurface, width: u32, height: u32, content_height: u32) -> Self {
+        Self {
+            layer,
+            width,
+            height,
+            content_height,
+            hits: Vec::new(),
+            text_fields: Vec::new(),
+            scroll_areas: Vec::new(),
+            focused_text: None,
+            hover: None,
+            pressed: None,
+            pressed_button: None,
+            clicked_button: None,
+            pointer_position: None,
+        }
+    }
+
+    fn hit_at(&self, pos: (f64, f64)) -> Option<usize> {
+        self.hits.iter().rposition(|hit| hit.contains(pos.0, pos.1))
+    }
+
+    fn text_field_at(&self, pos: (f64, f64)) -> Option<String> {
+        self.text_fields
+            .iter()
+            .rfind(|field| field.contains(pos.0, pos.1))
+            .map(|field| field.id.clone())
+    }
+
+    fn set_focus_from_pointer(&mut self, pos: (f64, f64)) -> bool {
+        let new_focus = self.text_field_at(pos);
+
+        if self.focused_text != new_focus {
+            self.focused_text = new_focus;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn reset_pointer(&mut self) {
+        self.hover = None;
+        self.pressed = None;
+        self.pressed_button = None;
+        self.clicked_button = None;
+        self.pointer_position = None;
+    }
+}
+
+/// Una ventana normal de rshell.
+struct WindowEntry {
+    name: String,
+    cfg: WindowCfg,
+    win: Win,
+    node: Option<ui::Node>,
+    node_cached: bool,
+}
+
+/// Un menú desplegable abierto.
+struct Popup {
+    name: String,
+    cfg: PopupCfg,
+    node: Option<ui::Node>,
+    requested: (u32, u32),
+    win: Win,
+}
+
+struct App {
+    registry_state: RegistryState,
+    seat_state: SeatState,
+    output_state: OutputState,
+
+    shm: Shm,
+    pool: SlotPool,
+
+    compositor: CompositorState,
+    layer_shell: LayerShell,
+    qh: QueueHandle<App>,
+
+    windows: Vec<WindowEntry>,
+    popup: Option<Popup>,
+
+    catcher: Option<LayerSurface>,
+
+    runtime: Runtime,
+    battery: BatteryService,
+    network: NetworkService,
+
+    reload: Arc<AtomicBool>,
+    hyprland_dirty: Arc<AtomicBool>,
+
+    pointer: Option<wl_pointer::WlPointer>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+
+    keyboard_focus: Option<wl_surface::WlSurface>,
+}
+
+/// Convierte el nombre de la capa a Layer.
+fn layer_from(s: &str) -> Layer {
+    match s {
+        "background" => Layer::Background,
+        "bottom" => Layer::Bottom,
+        "overlay" => Layer::Overlay,
+        _ => Layer::Top,
+    }
+}
+
+/// Convierte un anclaje de ventana en Anchor.
+fn anchor_from(s: &str) -> Anchor {
+    match s {
+        "all" | "fill" | "fullscreen" => {
+            Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT
+        }
+        "top" => Anchor::TOP | Anchor::LEFT | Anchor::RIGHT,
+        "bottom" => Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
+        "left" => Anchor::LEFT | Anchor::TOP | Anchor::BOTTOM,
+        "right" => Anchor::RIGHT | Anchor::TOP | Anchor::BOTTOM,
+        "top-left" => Anchor::TOP | Anchor::LEFT,
+        "top-right" => Anchor::TOP | Anchor::RIGHT,
+        "bottom-left" => Anchor::BOTTOM | Anchor::LEFT,
+        "bottom-right" => Anchor::BOTTOM | Anchor::RIGHT,
+        "center" | "none" => Anchor::empty(),
+        _ => Anchor::TOP | Anchor::LEFT | Anchor::RIGHT,
+    }
+}
+
+/// Hace que una superficie no reciba eventos de mouse ni de touch.
+fn set_empty_input_region(compositor: &CompositorState, surface: &wl_surface::WlSurface) {
+    match Region::new(compositor) {
+        Ok(region) => {
+            surface.set_input_region(Some(region.wl_region()));
+        }
+        Err(error) => {
+            eprintln!("[rshell:wayland] No se pudo crear la región de entrada: {error}");
+        }
+    }
+}
+
+/// Crea la superficie de una ventana a partir de su especificación.
+fn create_window(
+    compositor: &CompositorState,
+    layer_shell: &LayerShell,
+    qh: &QueueHandle<App>,
+    spec: &WindowSpec,
+) -> WindowEntry {
+    let surface = compositor.create_surface(qh);
+
+    if !spec.cfg.interactive {
+        set_empty_input_region(compositor, &surface);
+    }
+
+    let layer = layer_shell.create_layer_surface(
+        qh,
+        surface,
+        layer_from(&spec.cfg.layer),
+        Some(format!("rshell-{}", spec.name)),
+        None,
+    );
+
+    layer.set_anchor(anchor_from(&spec.cfg.anchor));
+    let content_height = spec.cfg.height;
+
+    layer.set_size(spec.cfg.width, content_height);
+
+    // La zona exclusiva conserva la altura original.
+    layer.set_exclusive_zone(exclusive_zone(&spec.cfg));
+
+    layer.set_keyboard_interactivity(if spec.cfg.interactive {
+        KeyboardInteractivity::OnDemand
+    } else {
+        KeyboardInteractivity::None
+    });
+
+    layer.commit();
+
+    WindowEntry {
+        name: spec.name.clone(),
+        cfg: spec.cfg.clone(),
+        win: Win::new(layer, 0, 0, content_height),
+        node: None,
+        node_cached: false,
+    }
+}
+
+/// Anclaje de un menú: una esquina o un borde de la pantalla.
+fn popup_anchor(s: &str) -> Anchor {
+    match s {
+        "top" => Anchor::TOP,
+        "bottom" => Anchor::BOTTOM,
+        "left" => Anchor::LEFT,
+        "right" => Anchor::RIGHT,
+        "top-right" => Anchor::TOP | Anchor::RIGHT,
+        "bottom-left" => Anchor::BOTTOM | Anchor::LEFT,
+        "bottom-right" => Anchor::BOTTOM | Anchor::RIGHT,
+        "center" => Anchor::empty(),
+        _ => Anchor::TOP | Anchor::LEFT,
+    }
+}
+
+/// Calcula la zona exclusiva de una ventana según su anclaje.
+fn exclusive_zone(cfg: &WindowCfg) -> i32 {
+    if cfg.layer == "background" {
+        return -1;
+    }
+
+    if !cfg.exclusive {
+        return 0;
+    }
+
+    let anchor = anchor_from(&cfg.anchor);
+
+    if anchor.contains(Anchor::TOP)
+        && anchor.contains(Anchor::BOTTOM)
+        && anchor.contains(Anchor::LEFT)
+        && anchor.contains(Anchor::RIGHT)
+    {
+        return 0;
+    }
+
+    if anchor.contains(Anchor::TOP) || anchor.contains(Anchor::BOTTOM) {
+        cfg.height as i32
+    } else if anchor.contains(Anchor::LEFT) || anchor.contains(Anchor::RIGHT) {
+        cfg.width as i32
+    } else {
+        0
+    }
+}
+
+/// Márgenes (top, right, bottom, left) del menú.
+fn popup_margins(
+    cfg: &PopupCfg,
+    anchor: Anchor,
+    attach: Option<Rect4>,
+    window_w: u32,
+    window_h: u32,
+) -> (i32, i32, i32, i32) {
+    let (mut top, mut right, mut bottom, mut left) = cfg.margin;
+
+    if cfg.attach_button {
+        if let Some((bx, by, bw, bh)) = attach {
+            let (ox, oy) = cfg.offset;
+
+            if anchor.contains(Anchor::TOP) {
+                top = (by + bh).round() as i32 + oy;
+            }
+
+            if anchor.contains(Anchor::BOTTOM) {
+                bottom = (window_h as f32 - by).round() as i32 + oy;
+            }
+
+            if anchor.contains(Anchor::LEFT) {
+                left = bx.round() as i32 + ox;
+            }
+
+            if anchor.contains(Anchor::RIGHT) {
+                right = (window_w as f32 - (bx + bw)).round() as i32 + ox;
+            }
+        }
+    }
+
+    (top, right, bottom, left)
+}
+
+/// Tamaño natural (en píxeles) de un árbol.
+fn natural_size(node: Option<&ui::Node>) -> (u32, u32) {
+    match node {
+        Some(node) => {
+            let (width, height) = ui::measure(node);
+            (width.ceil().max(1.0) as u32, height.ceil().max(1.0) as u32)
+        }
+        None => (1, 1),
+    }
+}
+
+/// Ejecuta un comando de shell sin bloquear la interfaz.
+fn spawn_command(cmd: &str) {
+    match Command::new("setsid")
+        .arg("--")
+        .arg("sh")
+        .arg("-c")
+        .arg(cmd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(error) => {
+            eprintln!("[rshell] No pude ejecutar `{cmd}`: {error}");
+        }
+    }
+}
+
+/// Ejecuta la acción de un botón según el botón físico utilizado.
+fn run_hit(hit: &Hit, button: u32) {
+    if button == BTN_RIGHT {
+        if let Some(callback) = &hit.on_right_click {
+            if let Err(error) = callback.call::<()>(()) {
+                eprintln!("[rshell] Error en on_right_click:\n{error}");
+            }
+        }
+
+        return;
+    }
+
+    if button != BTN_LEFT {
+        return;
+    }
+
+    if let Some(command) = &hit.command {
+        spawn_command(command);
+    }
+
+    if let Some(callback) = &hit.on_click {
+        if let Err(error) = callback.call::<()>(()) {
+            eprintln!("[rshell] Error en on_click:\n{error}");
+        }
+    }
+}
+
+/// Despierta el event loop de Wayland.
+fn wake_wayland(conn: &Connection, qh: &QueueHandle<App>) {
+    let _callback = conn.display().sync(qh, ());
+    let _ = conn.flush();
+}
+
+/// Dibuja un árbol en una superficie y devuelve todas sus zonas interactivas.
+fn paint(
+    pool: &mut SlotPool,
+    layer: &LayerSurface,
+    node: Option<&ui::Node>,
+    width: u32,
+    height: u32,
+    hover: Option<usize>,
+    pressed: Option<usize>,
+    focused_text: Option<&str>,
+) -> PaintResult {
+    if width == 0 || height == 0 {
+        return PaintResult::empty();
+    }
+
+    let Some(mut pixmap) = Pixmap::new(width, height) else {
+        eprintln!("[rshell] No se pudo crear el Pixmap.");
+        return PaintResult::empty();
+    };
+
+    let mut ctx = DrawCtx {
+        hover,
+        pressed,
+        hits: Vec::new(),
+        text_fields: Vec::new(),
+        scroll_areas: Vec::new(),
+        focused_text: focused_text.map(str::to_string),
+    };
+
+    if let Some(node) = node {
+        ui::draw_root(node, &mut pixmap, width as f32, height as f32, &mut ctx);
+    }
+
+    let stride = width as i32 * 4;
+
+    let (buffer, canvas) = match pool.create_buffer(
+        width as i32,
+        height as i32,
+        stride,
+        wl_shm::Format::Argb8888,
+    ) {
+        Ok(result) => result,
+        Err(error) => {
+            eprintln!("[rshell] Error creando buffer: {error}");
+            return PaintResult {
+                hits: ctx.hits,
+                text_fields: ctx.text_fields,
+                scroll_areas: ctx.scroll_areas,
+            };
+        }
+    };
+
+    for (dst, src) in canvas
+        .chunks_exact_mut(4)
+        .zip(pixmap.data().chunks_exact(4))
+    {
+        dst[0] = src[2];
+        dst[1] = src[1];
+        dst[2] = src[0];
+        dst[3] = src[3];
+    }
+
+    let surface = layer.wl_surface();
+    surface.damage_buffer(0, 0, width as i32, height as i32);
+
+    if let Err(error) = buffer.attach_to(surface) {
+        eprintln!("[rshell] Error adjuntando buffer: {error}");
+        return PaintResult {
+            hits: ctx.hits,
+            text_fields: ctx.text_fields,
+            scroll_areas: ctx.scroll_areas,
+        };
+    }
+
+    layer.commit();
+
+    PaintResult {
+        hits: ctx.hits,
+        text_fields: ctx.text_fields,
+        scroll_areas: ctx.scroll_areas,
+    }
+}
+
+/// Procesa los eventos del puntero y detecta clics izquierdo y derecho.
+fn handle_pointer(win: &mut Win, event: &PointerEvent) -> (bool, Option<usize>) {
+    let mut dirty = false;
+    let mut click = None;
+
+    win.clicked_button = None;
+
+    match event.kind {
+        PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+            let position = event.position;
+
+            if win.pointer_position != Some(position) {
+                win.pointer_position = Some(position);
+            }
+
+            let new_hover = win.hit_at(position);
+
+            if new_hover != win.hover {
+                win.hover = new_hover;
+                dirty = true;
+            }
+        }
+
+        PointerEventKind::Leave { .. } => {
+            if win.pointer_position.is_some()
+                || win.hover.is_some()
+                || win.pressed.is_some()
+                || win.pressed_button.is_some()
+            {
+                win.pointer_position = None;
+                win.hover = None;
+                win.pressed = None;
+                win.pressed_button = None;
+                dirty = true;
+            }
+        }
+
+        PointerEventKind::Press { button, .. } if button == BTN_LEFT || button == BTN_RIGHT => {
+            if let Some(hover) = win.hover {
+                win.pressed = Some(hover);
+                win.pressed_button = Some(button);
+                dirty = true;
+            }
+        }
+
+        PointerEventKind::Release { button, .. } if button == BTN_LEFT || button == BTN_RIGHT => {
+            if win.pressed_button == Some(button) {
+                if let Some(pressed) = win.pressed.take() {
+                    dirty = true;
+
+                    if win.hover == Some(pressed) {
+                        click = Some(pressed);
+                        win.clicked_button = Some(button);
+                    }
+                }
+
+                win.pressed_button = None;
+            }
+        }
+
+        _ => {}
+    }
+
+    (dirty, click)
+}
+
+pub fn run() {
+    let conn = Connection::connect_to_env().expect("¿Estás dentro de una sesión Wayland?");
+
+    let (globals, mut event_queue) = registry_queue_init(&conn).unwrap();
+    let qh = event_queue.handle();
+
+    let compositor = CompositorState::bind(&globals, &qh).unwrap();
+
+    let layer_shell = LayerShell::bind(&globals, &qh).expect("No se encontró wlr-layer-shell");
+
+    let shm = Shm::bind(&globals, &qh).unwrap();
+
+    let battery = BatteryService::start();
+    let network = NetworkService::start();
+
+    let runtime = Runtime::load(&battery, &network);
+
+    let windows: Vec<WindowEntry> = runtime
+        .windows()
+        .iter()
+        .map(|spec| create_window(&compositor, &layer_shell, &qh, spec))
+        .collect();
+
+    for entry in &windows {
+        runtime.set_window_open(&entry.name, true);
+    }
+
+    let pool = SlotPool::new(1920 * 1080 * 4, &shm).unwrap();
+
+    let reload = Arc::new(AtomicBool::new(false));
+    let hyprland_dirty = Arc::new(AtomicBool::new(false));
+
+    let mut app = App {
+        registry_state: RegistryState::new(&globals),
+        seat_state: SeatState::new(&globals, &qh),
+        output_state: OutputState::new(&globals, &qh),
+
+        shm,
+        pool,
+
+        compositor,
+        layer_shell,
+        qh: qh.clone(),
+
+        windows,
+        popup: None,
+        catcher: None,
+
+        runtime,
+        battery,
+        network,
+
+        reload: reload.clone(),
+        hyprland_dirty: hyprland_dirty.clone(),
+
+        pointer: None,
+        keyboard: None,
+        keyboard_focus: None,
+    };
+
+    let conn_config = conn.clone();
+    let qh_config = qh.clone();
+    let reload_config = reload.clone();
+
+    std::thread::spawn(move || {
+        config::watch(move || {
+            if !reload_config.swap(true, Ordering::SeqCst) {
+                wake_wayland(&conn_config, &qh_config);
+            }
+        });
+    });
+
+    let conn_hyprland = conn.clone();
+    let qh_hyprland = qh.clone();
+    let hyprland_dirty_listener = hyprland_dirty.clone();
+
+    hyprland::events::spawn(move || {
+        if !hyprland_dirty_listener.swap(true, Ordering::SeqCst) {
+            wake_wayland(&conn_hyprland, &qh_hyprland);
+        }
+    });
+
+    loop {
+        if let Err(error) = event_queue.blocking_dispatch(&mut app) {
+            eprintln!("[rshell:wayland] Error en event loop: {error}");
+            break;
+        }
+    }
+}
+
+/// Qué hace una tecla cuando hay un menú abierto.
+enum KeyAction {
+    Close,
+    Next,
+    Prev,
+    First,
+    Last,
+    Activate,
+    None,
+}
+
+fn key_action(key: Keysym) -> KeyAction {
+    if key == Keysym::Escape {
+        KeyAction::Close
+    } else if key == Keysym::Down || key == Keysym::KP_Down || key == Keysym::Tab {
+        KeyAction::Next
+    } else if key == Keysym::Up || key == Keysym::KP_Up || key == Keysym::ISO_Left_Tab {
+        KeyAction::Prev
+    } else if key == Keysym::Home {
+        KeyAction::First
+    } else if key == Keysym::End {
+        KeyAction::Last
+    } else if key == Keysym::Return || key == Keysym::KP_Enter {
+        KeyAction::Activate
+    } else {
+        KeyAction::None
+    }
+}
+
+/// Convierte una tecla Wayland en un nombre legible para Lua.
+fn key_to_string(key: Keysym, utf8: Option<&str>) -> String {
+    let name = match key {
+        Keysym::Escape => Some("Escape"),
+        Keysym::Left => Some("Left"),
+        Keysym::Right => Some("Right"),
+        Keysym::Up => Some("Up"),
+        Keysym::Down => Some("Down"),
+        Keysym::Home => Some("Home"),
+        Keysym::End => Some("End"),
+        Keysym::Page_Up => Some("PageUp"),
+        Keysym::Page_Down => Some("PageDown"),
+        Keysym::Return => Some("Return"),
+        Keysym::KP_Enter => Some("KP_Enter"),
+        Keysym::Tab => Some("Tab"),
+        Keysym::ISO_Left_Tab => Some("ISO_Left_Tab"),
+        Keysym::BackSpace => Some("BackSpace"),
+        Keysym::Delete => Some("Delete"),
+        Keysym::Insert => Some("Insert"),
+        Keysym::space => Some("space"),
+        Keysym::KP_Left => Some("KP_Left"),
+        Keysym::KP_Right => Some("KP_Right"),
+        Keysym::KP_Up => Some("KP_Up"),
+        Keysym::KP_Down => Some("KP_Down"),
+        Keysym::F1 => Some("F1"),
+        Keysym::F2 => Some("F2"),
+        Keysym::F3 => Some("F3"),
+        Keysym::F4 => Some("F4"),
+        Keysym::F5 => Some("F5"),
+        Keysym::F6 => Some("F6"),
+        Keysym::F7 => Some("F7"),
+        Keysym::F8 => Some("F8"),
+        Keysym::F9 => Some("F9"),
+        Keysym::F10 => Some("F10"),
+        Keysym::F11 => Some("F11"),
+        Keysym::F12 => Some("F12"),
+        _ => None,
+    };
+
+    if let Some(name) = name {
+        return name.to_string();
+    }
+
+    if let Some(text) = utf8 {
+        if !text.is_empty() {
+            return text.to_string();
+        }
+    }
+
+    format!("{key:?}")
+}
+
+/// Qué superficie recibió un evento del mouse.
+enum Target {
+    Window(usize),
+    Popup,
+    Catcher,
+    Other,
+}
+
+impl App {
+    // ---------------------------------------------------------
+    // Ventanas
+    // ---------------------------------------------------------
+
+    fn draw_window(&mut self, index: usize) {
+        let Some(entry) = self.windows.get(index) else {
+            return;
+        };
+
+        let name = entry.name.clone();
+        let is_dock = name == "dock";
+
+        let (width, height) = (entry.win.width, entry.win.height);
+
+        if width == 0 || height == 0 {
+            return;
+        }
+
+        // El dock conserva su árbol Lua entre movimientos del puntero.
+        // Las demás ventanas siguen generando su árbol en cada dibujo.
+        let transient_node = if is_dock {
+            None
+        } else {
+            self.runtime.render_window(&name)
+        };
+
+        if is_dock && !self.windows[index].node_cached {
+            let node = self.runtime.render_window(&name);
+            self.windows[index].node = node;
+            self.windows[index].node_cached = true;
+        }
+
+        let result = {
+            let entry = &self.windows[index];
+            let node = if is_dock {
+                entry.node.as_ref()
+            } else {
+                transient_node.as_ref()
+            };
+
+            paint(
+                &mut self.pool,
+                &entry.win.layer,
+                node,
+                width,
+                height,
+                entry.win.hover,
+                entry.win.pressed,
+                entry.win.focused_text.as_deref(),
+            )
+        };
+
+        if let Some(entry) = self.windows.get_mut(index) {
+            entry.win.hits = result.hits;
+            entry.win.text_fields = result.text_fields;
+            entry.win.scroll_areas = result.scroll_areas;
+        }
+    }
+
+    fn invalidate_dock(&mut self) {
+        if let Some(entry) = self.windows.iter_mut().find(|entry| entry.name == "dock") {
+            entry.node = None;
+            entry.node_cached = false;
+        }
+    }
+
+    fn draw_windows(&mut self) {
+        for index in 0..self.windows.len() {
+            self.draw_window(index);
+        }
+    }
+
+    fn open_window(&mut self, name: &str) {
+        if self.windows.iter().any(|entry| entry.name == name) {
+            self.runtime.set_window_open(name, true);
+            return;
+        }
+
+        let Some(spec) = self.runtime.windows().iter().find(|spec| spec.name == name) else {
+            eprintln!("[rshell] No existe una ventana llamada `{name}`.");
+            return;
+        };
+
+        let entry = create_window(&self.compositor, &self.layer_shell, &self.qh, spec);
+
+        self.windows.push(entry);
+        self.runtime.set_window_open(name, true);
+    }
+
+    fn close_window(&mut self, name: &str) {
+        let Some(index) = self.windows.iter().position(|entry| entry.name == name) else {
+            self.runtime.set_window_open(name, false);
+            return;
+        };
+
+        let surface = self.windows[index].win.layer.wl_surface();
+
+        if self
+            .keyboard_focus
+            .as_ref()
+            .is_some_and(|focused| focused == surface)
+        {
+            self.keyboard_focus = None;
+        }
+
+        self.windows.remove(index);
+        self.runtime.set_window_open(name, false);
+    }
+
+    fn process_window_requests(&mut self) {
+        let requests = self.runtime.take_window_requests();
+
+        for request in requests {
+            match request {
+                WindowRequest::Open(name) => self.open_window(&name),
+                WindowRequest::Close(name) => self.close_window(&name),
+                WindowRequest::Toggle(name) => {
+                    let is_open = self.windows.iter().any(|entry| entry.name == name);
+
+                    if is_open {
+                        self.close_window(&name);
+                    } else {
+                        self.open_window(&name);
+                    }
+                }
+            }
+        }
+    }
+
+    fn sync_windows(&mut self, open_windows: &[String]) {
+        let mut old = std::mem::take(&mut self.windows);
+
+        for name in open_windows {
+            let Some(spec) = self
+                .runtime
+                .windows()
+                .iter()
+                .find(|spec| spec.name == *name)
+            else {
+                continue;
+            };
+
+            let existing = old
+                .iter()
+                .position(|entry| entry.name == spec.name && entry.cfg == spec.cfg);
+
+            let entry = match existing {
+                Some(index) => {
+                    let mut entry = old.remove(index);
+                    entry.win.reset_pointer();
+                    entry.node = None;
+                    entry.node_cached = false;
+                    entry
+                }
+                None => {
+                    if let Some(index) = old.iter().position(|entry| entry.name == spec.name) {
+                        old.remove(index);
+                    }
+
+                    create_window(&self.compositor, &self.layer_shell, &self.qh, spec)
+                }
+            };
+
+            self.runtime.set_window_open(&entry.name, true);
+            self.windows.push(entry);
+        }
+
+        for entry in old {
+            self.runtime.set_window_open(&entry.name, false);
+        }
+
+        for spec in self.runtime.windows() {
+            if !self.windows.iter().any(|entry| entry.name == spec.name) {
+                self.runtime.set_window_open(&spec.name, false);
+            }
+        }
+
+        if let Some(focused) = self.keyboard_focus.as_ref() {
+            let still_exists = self
+                .windows
+                .iter()
+                .any(|entry| entry.win.layer.wl_surface() == focused);
+
+            if !still_exists {
+                self.keyboard_focus = None;
+            }
+        }
+    }
+
+    fn process_pending_updates(&mut self) {
+        let hyprland_changed = self.hyprland_dirty.swap(false, Ordering::SeqCst);
+
+        if self.reload.swap(false, Ordering::SeqCst) {
+            self.close_popup();
+
+            let open_windows: Vec<String> = self
+                .windows
+                .iter()
+                .map(|entry| entry.name.clone())
+                .collect();
+
+            let text_fields = self.runtime.shared_text_field_state();
+
+            self.runtime =
+                Runtime::load_with_text_fields(&self.battery, &self.network, text_fields);
+
+            self.sync_windows(&open_windows);
+            self.draw_windows();
+
+            eprintln!("[rshell] Configuración recargada.");
+            return;
+        }
+
+        if hyprland_changed {
+            self.runtime.refresh_hyprland();
+            self.invalidate_dock();
+
+            for index in 0..self.windows.len() {
+                if self.windows[index].cfg.live || self.windows[index].name == "dock" {
+                    self.draw_window(index);
+                }
+            }
+
+            self.refresh_popup();
+        }
+    }
+
+    fn activate_window(&mut self, window_index: usize, id: usize) {
+        let Some(entry) = self.windows.get(window_index) else {
+            return;
+        };
+
+        let Some(hit) = entry.win.hits.get(id).cloned() else {
+            return;
+        };
+
+        let size = (entry.win.width, entry.win.height);
+        let button = entry.win.clicked_button.unwrap_or(BTN_LEFT);
+
+        run_hit(&hit, button);
+        self.invalidate_dock();
+
+        self.process_menu_requests(Some((hit.x, hit.y, hit.w, hit.h)), size);
+
+        self.process_window_requests();
+    }
+
+    // ---------------------------------------------------------
+    // Entrada de texto
+    // ---------------------------------------------------------
+
+    fn focused_text_field(&self) -> Option<(bool, usize, String)> {
+        if let Some(popup) = self.popup.as_ref() {
+            if let Some(id) = popup.win.focused_text.as_ref() {
+                return Some((true, 0, id.clone()));
+            }
+        }
+
+        self.windows.iter().enumerate().find_map(|(index, entry)| {
+            entry
+                .win
+                .focused_text
+                .as_ref()
+                .map(|id| (false, index, id.clone()))
+        })
+    }
+
+    fn edit_focused_text(&mut self, event: &KeyEvent) -> bool {
+        let Some((is_popup, index, id)) = self.focused_text_field() else {
+            return false;
+        };
+
+        let mut value = self.runtime.text_field_value(&id);
+
+        if event.keysym == Keysym::Escape {
+            if is_popup {
+                if let Some(popup) = self.popup.as_mut() {
+                    popup.win.focused_text = None;
+                }
+                self.draw_popup();
+            } else if let Some(entry) = self.windows.get_mut(index) {
+                entry.win.focused_text = None;
+                self.draw_window(index);
+            }
+
+            return true;
+        }
+
+        if event.keysym == Keysym::Return || event.keysym == Keysym::KP_Enter {
+            if is_popup {
+                if let Some(popup) = self.popup.as_mut() {
+                    popup.win.focused_text = None;
+                }
+                self.draw_popup();
+            } else if let Some(entry) = self.windows.get_mut(index) {
+                entry.win.focused_text = None;
+                self.draw_window(index);
+            }
+
+            return true;
+        }
+
+        let mut changed = false;
+
+        if event.keysym == Keysym::BackSpace || event.keysym == Keysym::Delete {
+            if value.pop().is_some() {
+                changed = true;
+            }
+        } else if let Some(text) = event.utf8.as_deref() {
+            if !text.is_empty() && !text.chars().any(char::is_control) {
+                value.push_str(text);
+                changed = true;
+            }
+        }
+
+        if changed {
+            self.runtime.set_text_field_value(&id, value);
+
+            if is_popup {
+                self.refresh_popup();
+            } else {
+                if self.windows.get(index).is_some_and(|entry| entry.name == "dock") {
+                    self.invalidate_dock();
+                }
+                self.draw_window(index);
+            }
+        }
+
+        true
+    }
+
+    // ---------------------------------------------------------
+    // Menús desplegables
+    // ---------------------------------------------------------
+
+    fn process_menu_requests(&mut self, attach: Option<Rect4>, origin_size: (u32, u32)) {
+        for request in self.runtime.take_menu_requests() {
+            match request {
+                MenuRequest::Open(name) => {
+                    self.open_popup(&name, attach, origin_size);
+                }
+                MenuRequest::Close => self.close_popup(),
+                MenuRequest::Toggle(name) => {
+                    let is_open = self.popup.as_ref().is_some_and(|popup| popup.name == name);
+
+                    if is_open {
+                        self.close_popup();
+                    } else {
+                        self.open_popup(&name, attach, origin_size);
+                    }
+                }
+            }
+        }
+    }
+
+    fn open_popup(&mut self, name: &str, attach: Option<Rect4>, origin_size: (u32, u32)) {
+        if self.popup.as_ref().is_some_and(|popup| popup.name == name) {
+            return;
+        }
+
+        self.close_popup();
+
+        let Some(cfg) = self.runtime.popup_cfg(name) else {
+            eprintln!("[rshell] No existe un menú llamado `{name}`.");
+            return;
+        };
+
+        let node = self.runtime.render_popup(name);
+        let (natural_width, natural_height) = natural_size(node.as_ref());
+
+        let catcher_surface = self.compositor.create_surface(&self.qh);
+
+        let catcher = self.layer_shell.create_layer_surface(
+            &self.qh,
+            catcher_surface,
+            Layer::Top,
+            Some("rshell-catcher"),
+            None,
+        );
+
+        catcher.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
+        catcher.set_exclusive_zone(-1);
+        catcher.set_size(0, 0);
+        catcher.set_keyboard_interactivity(KeyboardInteractivity::None);
+        catcher.commit();
+
+        let surface = self.compositor.create_surface(&self.qh);
+
+        let layer = self.layer_shell.create_layer_surface(
+            &self.qh,
+            surface,
+            layer_from(&cfg.layer),
+            Some(format!("rshell-popup-{name}")),
+            None,
+        );
+
+        let anchor = popup_anchor(&cfg.anchor);
+
+        let (top, right, bottom, left) =
+            popup_margins(&cfg, anchor, attach, origin_size.0, origin_size.1);
+
+        layer.set_anchor(anchor);
+        layer.set_margin(top, right, bottom, left);
+        layer.set_exclusive_zone(-1);
+
+        layer.set_keyboard_interactivity(if cfg.keyboard {
+            KeyboardInteractivity::OnDemand
+        } else {
+            KeyboardInteractivity::None
+        });
+
+        layer.set_size(natural_width, natural_height);
+        layer.commit();
+
+        self.catcher = Some(catcher);
+
+        self.popup = Some(Popup {
+            name: name.to_string(),
+            cfg,
+            node,
+            requested: (natural_width, natural_height),
+            win: Win::new(layer, 0, 0, natural_height),
+        });
+
+        self.runtime.set_open_menu(Some(name.to_string()));
+    }
+
+    fn close_popup(&mut self) {
+        // Evita conservar una referencia al popup como foco de teclado.
+        if let Some(popup) = self.popup.as_ref() {
+            let popup_surface = popup.win.layer.wl_surface();
+
+            if self
+                .keyboard_focus
+                .as_ref()
+                .is_some_and(|focused| focused == popup_surface)
+            {
+                self.keyboard_focus = None;
+            }
+        }
+
+        // Destruye el popup y la superficie que detecta clics externos.
+        self.popup = None;
+        self.catcher = None;
+
+        // Actualiza el estado del menú en Lua.
+        self.runtime.set_open_menu(None);
+    }
+
+    fn draw_popup(&mut self) {
+        let Some(popup) = self.popup.as_mut() else {
+            return;
+        };
+
+        if popup.win.width == 0 || popup.win.height == 0 {
+            return;
+        }
+
+        let (width, height) = (popup.win.width, popup.win.height);
+
+        let result = paint(
+            &mut self.pool,
+            &popup.win.layer,
+            popup.node.as_ref(),
+            width,
+            height,
+            popup.win.hover,
+            popup.win.pressed,
+            popup.win.focused_text.as_deref(),
+        );
+
+        popup.win.hits = result.hits;
+        popup.win.text_fields = result.text_fields;
+        popup.win.scroll_areas = result.scroll_areas;
+    }
+
+    fn refresh_popup(&mut self) {
+        let Some(name) = self.popup.as_ref().map(|popup| popup.name.clone()) else {
+            return;
+        };
+
+        let node = self.runtime.render_popup(&name);
+        let natural = natural_size(node.as_ref());
+
+        let resize = {
+            let Some(popup) = self.popup.as_mut() else {
+                return;
+            };
+
+            popup.node = node;
+
+            if natural != popup.requested {
+                popup.requested = natural;
+                popup.win.layer.set_size(natural.0, natural.1);
+                popup.win.layer.commit();
+                true
+            } else {
+                false
+            }
+        };
+
+        if !resize {
+            self.draw_popup();
+        }
+    }
+
+    fn activate_popup(&mut self, id: usize) {
+        let Some(popup) = self.popup.as_ref() else {
+            return;
+        };
+
+        let name = popup.name.clone();
+        let close = popup.cfg.close_on_select;
+
+        let Some(hit) = popup.win.hits.get(id).cloned() else {
+            return;
+        };
+
+        let button = popup.win.clicked_button.unwrap_or(BTN_LEFT);
+
+        run_hit(&hit, button);
+
+        self.process_menu_requests(None, (0, 0));
+        self.process_window_requests();
+
+        let still_open = self.popup.as_ref().is_some_and(|popup| popup.name == name);
+
+        if close && still_open {
+            self.close_popup();
+        } else if still_open {
+            self.refresh_popup();
+        }
+    }
+
+    // ---------------------------------------------------------
+    // Teclado
+    // ---------------------------------------------------------
+
+    fn dispatch_window_key(&mut self, key: &str) -> bool {
+        let Some(surface) = self.keyboard_focus.as_ref() else {
+            return false;
+        };
+
+        let Some(name) = self
+            .windows
+            .iter()
+            .find(|entry| entry.win.layer.wl_surface() == surface)
+            .map(|entry| entry.name.clone())
+        else {
+            return false;
+        };
+
+        let handled = self.runtime.handle_window_key(&name, key);
+
+        if handled {
+            self.process_window_requests();
+
+            self.invalidate_dock();
+
+            if let Some(index) = self.windows.iter().position(|entry| entry.name == name) {
+                self.draw_window(index);
+            }
+        }
+
+        handled
+    }
+
+    fn on_key(&mut self, key: Keysym) {
+        if self.popup.is_none() {
+            return;
+        }
+
+        match key_action(key) {
+            KeyAction::None => {}
+
+            KeyAction::Close => {
+                self.close_popup();
+                self.draw_windows();
+            }
+
+            KeyAction::Activate => {
+                let id = self.popup.as_ref().and_then(|popup| popup.win.hover);
+
+                if let Some(id) = id {
+                    self.activate_popup(id);
+                    self.draw_windows();
+                    self.draw_popup();
+                }
+            }
+
+            action => {
+                if let Some(popup) = self.popup.as_mut() {
+                    let count = popup.win.hits.len();
+
+                    if count > 0 {
+                        let current = popup.win.hover;
+
+                        let next = match (action, current) {
+                            (KeyAction::Next, None) => 0,
+                            (KeyAction::Next, Some(index)) => (index + 1) % count,
+                            (KeyAction::Prev, None) => count - 1,
+                            (KeyAction::Prev, Some(index)) => (index + count - 1) % count,
+                            (KeyAction::First, _) => 0,
+                            (KeyAction::Last, _) => count - 1,
+                            (_, current) => current.unwrap_or(0),
+                        };
+
+                        popup.win.hover = Some(next);
+                    }
+                }
+
+                self.draw_popup();
+            }
+        }
+    }
+
+    // ---------------------------------------------------------
+    // Mouse
+    // ---------------------------------------------------------
+
+    fn target_of(&self, surface: &wl_surface::WlSurface) -> Target {
+        if let Some(index) = self
+            .windows
+            .iter()
+            .position(|entry| entry.win.layer.wl_surface() == surface)
+        {
+            Target::Window(index)
+        } else if self
+            .popup
+            .as_ref()
+            .is_some_and(|popup| popup.win.layer.wl_surface() == surface)
+        {
+            Target::Popup
+        } else if self
+            .catcher
+            .as_ref()
+            .is_some_and(|catcher| catcher.wl_surface() == surface)
+        {
+            Target::Catcher
+        } else {
+            Target::Other
+        }
+    }
+}
+
+// =============================================================
+// Layer Shell
+// =============================================================
+
+impl LayerShellHandler for App {
+    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
+        let surface = layer.wl_surface();
+
+        if let Some(index) = self
+            .windows
+            .iter()
+            .position(|entry| entry.win.layer.wl_surface() == surface)
+        {
+            let entry = self.windows.remove(index);
+
+            if self
+                .keyboard_focus
+                .as_ref()
+                .is_some_and(|focused| focused == surface)
+            {
+                self.keyboard_focus = None;
+            }
+
+            self.runtime.set_window_open(&entry.name, false);
+
+            eprintln!(
+                "[rshell:wayland] El compositor cerró la ventana `{}`.",
+                entry.name
+            );
+
+            return;
+        }
+
+        let popup_closed = self
+            .popup
+            .as_ref()
+            .is_some_and(|popup| popup.win.layer.wl_surface() == surface);
+
+        let catcher_closed = self
+            .catcher
+            .as_ref()
+            .is_some_and(|catcher| catcher.wl_surface() == surface);
+
+        if popup_closed || catcher_closed {
+            self.close_popup();
+            self.draw_windows();
+        }
+    }
+
+    fn configure(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        layer: &LayerSurface,
+        configure: LayerSurfaceConfigure,
+        _: u32,
+    ) {
+        let surface = layer.wl_surface();
+
+        if let Some(index) = self
+            .windows
+            .iter()
+            .position(|entry| entry.win.layer.wl_surface() == surface)
+        {
+            if let Some(entry) = self.windows.get_mut(index) {
+                let (new_width, new_height) = configure.new_size;
+
+                entry.win.width = if new_width == 0 {
+                    entry.cfg.width
+                } else {
+                    new_width
+                };
+
+                entry.win.height = if new_height == 0 {
+                    entry.win.content_height
+                } else {
+                    new_height
+                };
+            }
+
+            self.draw_window(index);
+        } else if self
+            .popup
+            .as_ref()
+            .is_some_and(|popup| popup.win.layer.wl_surface() == surface)
+        {
+            if let Some(popup) = self.popup.as_mut() {
+                popup.win.width = if configure.new_size.0 == 0 {
+                    popup.requested.0
+                } else {
+                    configure.new_size.0
+                };
+
+                popup.win.height = if configure.new_size.1 == 0 {
+                    popup.requested.1
+                } else {
+                    configure.new_size.1
+                };
+            }
+
+            self.draw_popup();
+        } else if let Some(catcher) = self
+            .catcher
+            .as_ref()
+            .filter(|catcher| catcher.wl_surface() == surface)
+        {
+            let (width, height) = configure.new_size;
+
+            let _ = paint(&mut self.pool, catcher, None, width, height, None, None, None);
+        }
+    }
+}
+
+// =============================================================
+// Wayland sync callback
+// =============================================================
+
+impl Dispatch<wl_callback::WlCallback, ()> for App {
+    fn event(
+        state: &mut Self,
+        _: &wl_callback::WlCallback,
+        _: wl_callback::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        state.process_pending_updates();
+    }
+}
+
+// =============================================================
+// Mouse
+// =============================================================
+
+impl PointerHandler for App {
+    fn pointer_frame(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_pointer::WlPointer,
+        events: &[PointerEvent],
+    ) {
+        let mut dirty_windows = Vec::new();
+        let mut popup_dirty = false;
+
+        for event in events {
+            match self.target_of(&event.surface) {
+                Target::Window(index) => {
+                    let mut focus_changed = false;
+
+                    if let PointerEventKind::Press { button, .. } = event.kind {
+                        if button == BTN_LEFT {
+                            if let Some(entry) = self.windows.get_mut(index) {
+                                if entry.cfg.interactive {
+                                    focus_changed =
+                                        entry.win.set_focus_from_pointer(event.position);
+                                }
+                            }
+                        }
+                    }
+
+                    let (dirty, click) = match self.windows.get_mut(index) {
+                        Some(entry) if entry.cfg.interactive => {
+                            handle_pointer(&mut entry.win, event)
+                        }
+                        _ => (false, None),
+                    };
+
+                    if (dirty || focus_changed) && !dirty_windows.contains(&index) {
+                        dirty_windows.push(index);
+                    }
+
+                    if let Some(id) = click {
+                        self.activate_window(index, id);
+
+                        if !dirty_windows.contains(&index) && self.windows.get(index).is_some() {
+                            dirty_windows.push(index);
+                        }
+
+                        popup_dirty = true;
+                    }
+                }
+
+                Target::Popup => {
+                    if let PointerEventKind::Press { button, .. } = event.kind {
+                        if button == BTN_LEFT {
+                            if let Some(popup) = self.popup.as_mut() {
+                                popup_dirty |= popup.win.set_focus_from_pointer(event.position);
+                            }
+                        }
+                    }
+
+                    let (dirty, click) = match self.popup.as_mut() {
+                        Some(popup) => handle_pointer(&mut popup.win, event),
+                        None => (false, None),
+                    };
+
+                    popup_dirty |= dirty;
+
+                    if let Some(id) = click {
+                        self.activate_popup(id);
+                        popup_dirty = true;
+                    }
+                }
+
+                Target::Catcher => {
+                    if let PointerEventKind::Press { .. } = event.kind {
+                        self.close_popup();
+                        popup_dirty = true;
+                    }
+                }
+
+                Target::Other => {}
+            }
+        }
+
+        for index in dirty_windows {
+            if index < self.windows.len() {
+                self.draw_window(index);
+            }
+        }
+
+        if popup_dirty {
+            self.draw_popup();
+        }
+    }
+}
+
+// =============================================================
+// Teclado
+// =============================================================
+
+impl KeyboardHandler for App {
+    fn enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        surface: &wl_surface::WlSurface,
+        _: u32,
+        _: &[u32],
+        _: &[Keysym],
+    ) {
+        self.keyboard_focus = Some(surface.clone());
+    }
+
+    fn leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        surface: &wl_surface::WlSurface,
+        _: u32,
+    ) {
+        if self
+            .keyboard_focus
+            .as_ref()
+            .is_some_and(|focused| focused == surface)
+        {
+            self.keyboard_focus = None;
+        }
+    }
+
+    fn press_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        event: KeyEvent,
+    ) {
+        let key_name = key_to_string(event.keysym, event.utf8.as_deref());
+
+        let callback_registered = self.dispatch_window_key(&key_name);
+
+        let is_text_input = event
+            .utf8
+            .as_deref()
+            .is_some_and(|text| !text.is_empty() && !text.chars().any(char::is_control));
+
+        if callback_registered && !is_text_input {
+            return;
+        }
+
+        if self.edit_focused_text(&event) {
+            return;
+        }
+
+        self.on_key(event.keysym);
+    }
+
+    fn release_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        _: KeyEvent,
+    ) {
+    }
+
+    fn update_modifiers(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        _: Modifiers,
+        _: u32,
+    ) {
+    }
+}
+
+// =============================================================
+// Compositor
+// =============================================================
+
+impl CompositorHandler for App {
+    fn scale_factor_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: i32,
+    ) {
+    }
+
+    fn transform_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: wl_output::Transform,
+    ) {
+    }
+
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
+
+    fn surface_enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
+
+    fn surface_leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
+}
+
+// =============================================================
+// Outputs
+// =============================================================
+
+impl OutputHandler for App {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.output_state
+    }
+
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+}
+
+// =============================================================
+// Seats
+// =============================================================
+
+impl SeatHandler for App {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seat_state
+    }
+
+    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+
+    fn new_capability(
+        &mut self,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        if capability == Capability::Pointer && self.pointer.is_none() {
+            self.pointer = self.seat_state.get_pointer(qh, &seat).ok();
+        }
+
+        if capability == Capability::Keyboard && self.keyboard.is_none() {
+            self.keyboard = self.seat_state.get_keyboard(qh, &seat, None).ok();
+        }
+    }
+
+    fn remove_capability(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        if capability == Capability::Pointer {
+            if let Some(pointer) = self.pointer.take() {
+                pointer.release();
+            }
+        }
+
+        if capability == Capability::Keyboard {
+            if let Some(keyboard) = self.keyboard.take() {
+                keyboard.release();
+            }
+
+            self.keyboard_focus = None;
+        }
+    }
+
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+}
+
+// =============================================================
+// Shared memory
+// =============================================================
+
+impl ShmHandler for App {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
+
+// =============================================================
+// Registry
+// =============================================================
+
+impl ProvidesRegistryState for App {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry_state
+    }
+
+    registry_handlers![OutputState, SeatState];
+}
+
+// =============================================================
+// Delegates
+// =============================================================
+
+delegate_compositor!(App);
+delegate_output!(App);
+delegate_shm!(App);
+delegate_seat!(App);
+delegate_pointer!(App);
+delegate_keyboard!(App);
+delegate_layer!(App);
+delegate_registry!(App);
