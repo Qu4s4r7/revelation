@@ -13,74 +13,6 @@ pub fn dir() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config/rshell")
 }
 
-// ---------- Magnificación del dock ----------
-
-#[derive(Debug, Clone, Copy)]
-pub struct DockMagnification {
-    pub enabled: bool,
-    pub scale: f32,
-    pub spread: f32,
-    pub speed: f32,
-}
-
-impl Default for DockMagnification {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            scale: 1.6,
-            spread: 2.0,
-            speed: 12.0,
-        }
-    }
-}
-
-/// Lee la configuración de magnificación desde theme.json.
-pub fn dock_magnification() -> DockMagnification {
-    let path = dir().join("theme.json");
-
-    let Ok(contents) = fs::read_to_string(path) else {
-        return DockMagnification::default();
-    };
-
-    let Ok(json) = serde_json::from_str::<serde_json::Value>(&contents) else {
-        return DockMagnification::default();
-    };
-
-    let Some(magnification) = json.get("dock").and_then(|dock| dock.get("magnification")) else {
-        return DockMagnification::default();
-    };
-
-    let defaults = DockMagnification::default();
-
-    DockMagnification {
-        enabled: magnification
-            .get("enabled")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(defaults.enabled),
-
-        scale: magnification
-            .get("scale")
-            .and_then(serde_json::Value::as_f64)
-            .map(|value| value as f32)
-            .unwrap_or(defaults.scale)
-            .clamp(1.0, 3.0),
-
-        spread: magnification
-            .get("spread")
-            .and_then(serde_json::Value::as_f64)
-            .map(|value| value as f32)
-            .unwrap_or(defaults.spread)
-            .clamp(0.1, 10.0),
-
-        speed: magnification
-            .get("speed")
-            .and_then(serde_json::Value::as_f64)
-            .map(|value| value as f32)
-            .unwrap_or(defaults.speed)
-            .clamp(1.0, 40.0),
-    }
-}
-
 // ---------- Configuración inicial ----------
 
 const DEFAULT_SHELL: &str = r##"-- shell.lua: archivo principal.
@@ -101,14 +33,6 @@ const DEFAULT_THEME: &str = r##"{
     "margin": 6,
     "padding": 12,
     "gap": 14
-  },
-  "dock": {
-    "magnification": {
-        "enabled": false,
-        "scale": 1.6,
-        "spread": 2.0,
-        "speed": 12.0
-    }
   },
   "font": {
     "size": 16
