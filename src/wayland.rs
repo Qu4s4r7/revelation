@@ -41,6 +41,7 @@ use crate::ui::{self, DrawCtx, Hit};
 
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
+const DRAG_THRESHOLD: f64 = 6.0;
 
 type Rect4 = (f32, f32, f32, f32);
 
@@ -61,6 +62,13 @@ impl PaintResult {
     }
 }
 
+/// Resultado de procesar un evento del puntero.
+struct PointerOutcome {
+    dirty: bool,
+    click: Option<usize>,
+    reorder: Option<(usize, usize)>,
+}
+
 /// Una ventana dibujada con el árbol de componentes.
 struct Win {
     layer: LayerSurface,
@@ -76,6 +84,10 @@ struct Win {
     pressed_button: Option<u32>,
     clicked_button: Option<u32>,
     pointer_position: Option<(f64, f64)>,
+    press_position: Option<(f64, f64)>,
+    dragging: Option<usize>,
+    drag_target_slot: Option<usize>,
+    drag_slots: Vec<(f32, f32)>,
 }
 
 impl Win {
@@ -94,6 +106,10 @@ impl Win {
             pressed_button: None,
             clicked_button: None,
             pointer_position: None,
+            press_position: None,
+            dragging: None,
+            drag_target_slot: None,
+            drag_slots: Vec::new(),
         }
     }
 
@@ -125,6 +141,35 @@ impl Win {
         self.pressed_button = None;
         self.clicked_button = None;
         self.pointer_position = None;
+        self.press_position = None;
+        self.dragging = None;
+        self.drag_target_slot = None;
+        self.drag_slots.clear();
+    }
+
+    fn capture_drag_slots(&mut self) {
+        self.drag_slots = self
+            .hits
+            .iter()
+            .filter(|h| h.drag_index.is_some() && h.w > 0.0)
+            .map(|h| (h.x, h.x + h.w))
+            .collect();
+    }
+
+    /// Devuelve el índice 0-based de la ranura destino según `pointer_x`.
+    fn compute_drag_slot(&self, pointer_x: f32) -> Option<usize> {
+        if self.drag_slots.is_empty() {
+            return None;
+        }
+
+        for (slot, (x0, x1)) in self.drag_slots.iter().enumerate() {
+            let mid = (x0 + x1) * 0.5;
+            if pointer_x < mid {
+                return Some(slot);
+            }
+        }
+
+        Some(self.drag_slots.len() - 1)
     }
 }
 
@@ -410,6 +455,7 @@ fn wake_wayland(conn: &Connection, qh: &QueueHandle<App>) {
 }
 
 /// Dibuja un árbol en una superficie y devuelve todas sus zonas interactivas.
+#[allow(clippy::too_many_arguments)]
 fn paint(
     pool: &mut SlotPool,
     layer: &LayerSurface,
@@ -419,6 +465,9 @@ fn paint(
     hover: Option<usize>,
     pressed: Option<usize>,
     focused_text: Option<&str>,
+    dragging_hit: Option<usize>,
+    drag_pointer_x: Option<f32>,
+    drag_target_slot: Option<usize>,
 ) -> PaintResult {
     if width == 0 || height == 0 {
         return PaintResult::empty();
@@ -436,6 +485,9 @@ fn paint(
         text_fields: Vec::new(),
         scroll_areas: Vec::new(),
         focused_text: focused_text.map(str::to_string),
+        dragging_hit,
+        drag_pointer_x,
+        drag_target_slot,
     };
 
     if let Some(node) = node {
@@ -492,26 +544,57 @@ fn paint(
     }
 }
 
-/// Procesa los eventos del puntero y detecta clics izquierdo y derecho.
-fn handle_pointer(win: &mut Win, event: &PointerEvent) -> (bool, Option<usize>) {
+/// Procesa los eventos del puntero, detecta clics y arrastre de botones.
+fn handle_pointer(win: &mut Win, event: &PointerEvent) -> PointerOutcome {
     let mut dirty = false;
     let mut click = None;
+    let mut reorder = None;
 
     win.clicked_button = None;
 
     match event.kind {
         PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
             let position = event.position;
+            let prev_x = win.pointer_position.map(|p| p.0);
+            win.pointer_position = Some(position);
 
-            if win.pointer_position != Some(position) {
-                win.pointer_position = Some(position);
+            if win.pressed_button == Some(BTN_LEFT) {
+                if let Some(pressed_idx) = win.pressed {
+                    let is_draggable = win
+                        .hits
+                        .get(pressed_idx)
+                        .and_then(|h| h.drag_index)
+                        .is_some();
+
+                    if is_draggable && win.dragging.is_none() {
+                        if let Some(start) = win.press_position {
+                            let dx = position.0 - start.0;
+                            let dy = position.1 - start.1;
+                            if dx.hypot(dy) >= DRAG_THRESHOLD {
+                                win.dragging = Some(pressed_idx);
+                                win.capture_drag_slots();
+                                win.drag_target_slot = win.compute_drag_slot(position.0 as f32);
+                                dirty = true;
+                            }
+                        }
+                    } else if win.dragging == Some(pressed_idx) {
+                        let new_slot = win.compute_drag_slot(position.0 as f32);
+                        if new_slot != win.drag_target_slot {
+                            win.drag_target_slot = new_slot;
+                            dirty = true;
+                        } else if prev_x != Some(position.0) {
+                            dirty = true;
+                        }
+                    }
+                }
             }
 
-            let new_hover = win.hit_at(position);
-
-            if new_hover != win.hover {
-                win.hover = new_hover;
-                dirty = true;
+            if win.dragging.is_none() {
+                let new_hover = win.hit_at(position);
+                if new_hover != win.hover {
+                    win.hover = new_hover;
+                    dirty = true;
+                }
             }
         }
 
@@ -520,11 +603,9 @@ fn handle_pointer(win: &mut Win, event: &PointerEvent) -> (bool, Option<usize>) 
                 || win.hover.is_some()
                 || win.pressed.is_some()
                 || win.pressed_button.is_some()
+                || win.dragging.is_some()
             {
-                win.pointer_position = None;
-                win.hover = None;
-                win.pressed = None;
-                win.pressed_button = None;
+                win.reset_pointer();
                 dirty = true;
             }
         }
@@ -533,16 +614,51 @@ fn handle_pointer(win: &mut Win, event: &PointerEvent) -> (bool, Option<usize>) 
             if let Some(hover) = win.hover {
                 win.pressed = Some(hover);
                 win.pressed_button = Some(button);
+                if button == BTN_LEFT {
+                    win.press_position = win.pointer_position;
+                    win.dragging = None;
+                    win.drag_target_slot = None;
+                    win.drag_slots.clear();
+                }
                 dirty = true;
             }
         }
 
         PointerEventKind::Release { button, .. } if button == BTN_LEFT || button == BTN_RIGHT => {
             if win.pressed_button == Some(button) {
+                let dragged = if button == BTN_LEFT {
+                    win.dragging.take()
+                } else {
+                    None
+                };
+                let target_slot = win.drag_target_slot.take();
+                win.drag_slots.clear();
+                win.press_position = None;
+
                 if let Some(pressed) = win.pressed.take() {
                     dirty = true;
 
-                    if win.hover == Some(pressed) {
+                    if let Some(drag_hit_idx) = dragged {
+                        if let (Some(from_app), Some(to_slot)) = (
+                            win.hits.get(drag_hit_idx).and_then(|h| h.drag_index),
+                            target_slot,
+                        ) {
+                            // `drag_index` en Lua es 1-based; `to_slot` es 0-based.
+                            let mut to_app = to_slot + 1;
+                            if let Some(px) = win.pointer_position.map(|p| p.0 as f32) {
+                                if let Some(&(x0, x1)) = win.drag_slots.get(to_slot) {
+                                    let mid = (x0 + x1) * 0.5;
+                                    // Si sueltas a la derecha del centro de la ranura, coloca después de ese slot
+                                    if px >= mid && to_app < win.drag_slots.len() {
+                                        to_app += 1;
+                                    }
+                                }
+                            }
+                            if from_app != to_app {
+                                reorder = Some((from_app, to_app));
+                            }
+                        }
+                    } else if win.hover == Some(pressed) {
                         click = Some(pressed);
                         win.clicked_button = Some(button);
                     }
@@ -555,7 +671,11 @@ fn handle_pointer(win: &mut Win, event: &PointerEvent) -> (bool, Option<usize>) 
         _ => {}
     }
 
-    (dirty, click)
+    PointerOutcome {
+        dirty,
+        click,
+        reorder,
+    }
 }
 
 pub fn run() {
@@ -743,31 +863,61 @@ impl App {
     // ---------------------------------------------------------
 
     fn draw_window(&mut self, index: usize) {
-        let Some(entry) = self.windows.get(index) else {
-            return;
+        let (
+            name,
+            is_dock,
+            width,
+            height,
+            dragging_hit,
+            drag_pointer_x,
+            drag_target_slot,
+            needs_dock_cache,
+        ) = {
+            let Some(entry) = self.windows.get(index) else {
+                return;
+            };
+
+            let name = entry.name.clone();
+            let is_dock = name == "dock";
+            let (width, height) = (entry.win.width, entry.win.height);
+
+            if width == 0 || height == 0 {
+                return;
+            }
+
+            let drag_pointer_x = if is_dock && entry.win.dragging.is_some() {
+                entry.win.pointer_position.map(|pos| pos.0 as f32)
+            } else {
+                None
+            };
+            let dragging_hit = if is_dock { entry.win.dragging } else { None };
+            let drag_target_slot = if is_dock { entry.win.drag_target_slot } else { None };
+            let needs_dock_cache = is_dock && !entry.node_cached;
+
+            (
+                name,
+                is_dock,
+                width,
+                height,
+                dragging_hit,
+                drag_pointer_x,
+                drag_target_slot,
+                needs_dock_cache,
+            )
         };
 
-        let name = entry.name.clone();
-        let is_dock = name == "dock";
-
-        let (width, height) = (entry.win.width, entry.win.height);
-
-        if width == 0 || height == 0 {
-            return;
-        }
-
-        // El dock conserva su árbol Lua entre movimientos del puntero.
-        // Las demás ventanas siguen generando su árbol en cada dibujo.
         let transient_node = if is_dock {
             None
         } else {
             self.runtime.render_window(&name)
         };
 
-        if is_dock && !self.windows[index].node_cached {
+        if needs_dock_cache {
             let node = self.runtime.render_window(&name);
-            self.windows[index].node = node;
-            self.windows[index].node_cached = true;
+            if let Some(entry) = self.windows.get_mut(index) {
+                entry.node = node;
+                entry.node_cached = true;
+            }
         }
 
         let result = {
@@ -787,6 +937,9 @@ impl App {
                 entry.win.hover,
                 entry.win.pressed,
                 entry.win.focused_text.as_deref(),
+                dragging_hit,
+                drag_pointer_x,
+                drag_target_slot,
             )
         };
 
@@ -1166,7 +1319,6 @@ impl App {
     }
 
     fn close_popup(&mut self) {
-        // Evita conservar una referencia al popup como foco de teclado.
         if let Some(popup) = self.popup.as_ref() {
             let popup_surface = popup.win.layer.wl_surface();
 
@@ -1179,11 +1331,9 @@ impl App {
             }
         }
 
-        // Destruye el popup y la superficie que detecta clics externos.
         self.popup = None;
         self.catcher = None;
 
-        // Actualiza el estado del menú en Lua.
         self.runtime.set_open_menu(None);
     }
 
@@ -1207,6 +1357,9 @@ impl App {
             popup.win.hover,
             popup.win.pressed,
             popup.win.focused_text.as_deref(),
+            None,
+            None,
+            None,
         );
 
         popup.win.hits = result.hits;
@@ -1491,7 +1644,19 @@ impl LayerShellHandler for App {
         {
             let (width, height) = configure.new_size;
 
-            let _ = paint(&mut self.pool, catcher, None, width, height, None, None, None);
+            let _ = paint(
+                &mut self.pool,
+                catcher,
+                None,
+                width,
+                height,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
         }
     }
 }
@@ -1544,18 +1709,29 @@ impl PointerHandler for App {
                         }
                     }
 
-                    let (dirty, click) = match self.windows.get_mut(index) {
+                    let outcome = match self.windows.get_mut(index) {
                         Some(entry) if entry.cfg.interactive => {
                             handle_pointer(&mut entry.win, event)
                         }
-                        _ => (false, None),
+                        _ => PointerOutcome {
+                            dirty: false,
+                            click: None,
+                            reorder: None,
+                        },
                     };
 
-                    if (dirty || focus_changed) && !dirty_windows.contains(&index) {
+                    if (outcome.dirty || focus_changed) && !dirty_windows.contains(&index) {
                         dirty_windows.push(index);
                     }
 
-                    if let Some(id) = click {
+                    if let Some((from_idx, to_idx)) = outcome.reorder {
+                        if self.runtime.reorder_dock(from_idx, to_idx) {
+                            self.invalidate_dock();
+                            if !dirty_windows.contains(&index) {
+                                dirty_windows.push(index);
+                            }
+                        }
+                    } else if let Some(id) = outcome.click {
                         self.activate_window(index, id);
 
                         if !dirty_windows.contains(&index) && self.windows.get(index).is_some() {
@@ -1575,14 +1751,18 @@ impl PointerHandler for App {
                         }
                     }
 
-                    let (dirty, click) = match self.popup.as_mut() {
+                    let outcome = match self.popup.as_mut() {
                         Some(popup) => handle_pointer(&mut popup.win, event),
-                        None => (false, None),
+                        None => PointerOutcome {
+                            dirty: false,
+                            click: None,
+                            reorder: None,
+                        },
                     };
 
-                    popup_dirty |= dirty;
+                    popup_dirty |= outcome.dirty;
 
-                    if let Some(id) = click {
+                    if let Some(id) = outcome.click {
                         self.activate_popup(id);
                         popup_dirty = true;
                     }

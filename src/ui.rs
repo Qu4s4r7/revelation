@@ -80,8 +80,6 @@ impl Spacing {
 
 // ---------- Posicionamiento absoluto ----------
 
-/// Distancia entre un borde del nodo (`top`, `right`, `bottom` o `left`)
-/// y el mismo borde de la caja de su padre.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Offset {
     Px(f32),
@@ -97,10 +95,6 @@ impl Offset {
     }
 }
 
-/// Nodo con `position = "absolute"`.
-///
-/// Sale del flujo de su padre: no ocupa espacio, no cuenta para `gap`
-/// ni `justify`, y se coloca respecto a la caja del padre.
 pub struct AbsoluteNode {
     pub node: Box<Node>,
     pub top: Option<Offset>,
@@ -144,6 +138,7 @@ pub struct Button {
     pub command: Option<String>,
     pub on_click: Option<Function>,
     pub on_right_click: Option<Function>,
+    pub drag_index: Option<usize>,
     pub children: Vec<Node>,
 }
 
@@ -168,7 +163,6 @@ pub struct ImageNode {
     pub fit: ImageFit,
 }
 
-/// Distribución de elementos en una cuadrícula.
 pub struct Grid {
     pub columns: usize,
     pub cell_width: Option<f32>,
@@ -182,7 +176,6 @@ pub struct Grid {
     pub children: Vec<Node>,
 }
 
-/// Área desplazable verticalmente.
 pub struct ScrollView {
     pub id: String,
     pub width: Dim,
@@ -194,7 +187,6 @@ pub struct ScrollView {
     pub child: Box<Node>,
 }
 
-/// Campo de texto.
 pub struct TextField {
     pub id: String,
     pub value: String,
@@ -233,7 +225,6 @@ pub enum Node {
     Grid(Grid),
     ScrollView(ScrollView),
     TextField(TextField),
-    /// Cualquier nodo con `position = "absolute"`.
     Absolute(AbsoluteNode),
 }
 
@@ -252,7 +243,6 @@ impl Node {
         }
     }
 
-    /// true si el nodo está fuera del flujo de su padre.
     pub fn is_absolute(&self) -> bool {
         matches!(self, Node::Absolute(_))
     }
@@ -295,6 +285,7 @@ pub struct Hit {
     pub command: Option<String>,
     pub on_click: Option<Function>,
     pub on_right_click: Option<Function>,
+    pub drag_index: Option<usize>,
 }
 
 impl Hit {
@@ -305,7 +296,6 @@ impl Hit {
     }
 }
 
-/// Zona interactiva de un TextField.
 #[derive(Clone)]
 pub struct TextFieldHit {
     pub id: String,
@@ -323,7 +313,6 @@ impl TextFieldHit {
     }
 }
 
-/// Zona desplazable de un ScrollView.
 #[derive(Clone)]
 pub struct ScrollHit {
     pub id: String,
@@ -343,7 +332,6 @@ impl ScrollHit {
     }
 }
 
-/// Estado del mouse y registros de interacción.
 pub struct DrawCtx {
     pub hover: Option<usize>,
     pub pressed: Option<usize>,
@@ -351,6 +339,9 @@ pub struct DrawCtx {
     pub text_fields: Vec<TextFieldHit>,
     pub scroll_areas: Vec<ScrollHit>,
     pub focused_text: Option<String>,
+    pub dragging_hit: Option<usize>,
+    pub drag_pointer_x: Option<f32>,
+    pub drag_target_slot: Option<usize>,
 }
 
 // ---------- Colores ----------
@@ -425,7 +416,6 @@ fn button_layout(b: &Button) -> ButtonLayout {
         let mut w: f32 = 0.0;
         let mut h: f32 = 0.0;
 
-        // Los hijos absolutos no dan tamaño al botón.
         for child in b.children.iter().filter(|child| !child.is_absolute()) {
             let (cw, ch) = measure(child);
             w = w.max(cw);
@@ -487,7 +477,6 @@ fn content_size(c: &Container) -> (f32, f32) {
             let mut cross: f32 = 0.0;
             let mut count = 0usize;
 
-            // Los hijos absolutos no cuentan: salen del flujo.
             for child in c.children.iter().filter(|child| !child.is_absolute()) {
                 let (m, x) = extent(child, horizontal);
                 main += m;
@@ -570,14 +559,12 @@ fn scroll_content_size(scroll: &ScrollView) -> (f32, f32) {
     measure(&scroll.child)
 }
 
-/// Tamaño de un nodo incluyendo su margin.
 pub fn measure_in(node: &Node, aw: Option<f32>, ah: Option<f32>) -> (f32, f32) {
     match node {
         Node::Text { measured, .. } => *measured,
 
         Node::Spacer { .. } => (0.0, 0.0),
 
-        // Un nodo absoluto no ocupa espacio en el flujo.
         Node::Absolute(_) => (0.0, 0.0),
 
         Node::Button(b) => {
@@ -675,8 +662,6 @@ pub fn draw(node: &Node, pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, ctx: &
     match node {
         Node::Spacer { .. } => {}
 
-        // Un nodo absoluto dibujado directamente (sin padre que lo
-        // posicione, por ejemplo como raíz) se pinta en su espacio.
         Node::Absolute(absolute) => {
             draw(&absolute.node, pm, x, y, w, h, ctx);
         }
@@ -750,11 +735,6 @@ pub fn draw(node: &Node, pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, ctx: &
 
 // ---------- Posicionamiento absoluto ----------
 
-/// Dibuja los hijos con `position = "absolute"` dentro de la caja
-/// de su padre `(x, y, ancho, alto)`.
-///
-/// Se pintan después del contenido normal (encima de él) y entre
-/// sí por `z_index`; con el mismo `z_index` conservan su orden.
 fn draw_absolute_children(
     children: &[Node],
     pm: &mut Pixmap,
@@ -773,7 +753,6 @@ fn draw_absolute_children(
         return;
     }
 
-    // `sort_by_key` es estable.
     absolutes.sort_by_key(|absolute| absolute.z_index);
 
     for absolute in absolutes {
@@ -794,11 +773,8 @@ fn draw_positioned(
 
     let (dim_w, dim_h) = absolute.node.dims();
 
-    // `Fill` y `Percent` se miden contra la caja del padre.
     let (natural_w, natural_h) = measure_in(&absolute.node, Some(cw), Some(ch));
 
-    // Sin tamaño propio y con los dos lados fijados, el nodo se estira
-    // entre ellos (igual que en CSS).
     let w = match (dim_w, left, right) {
         (Dim::Auto, Some(l), Some(r)) => (cw - l - r).max(0.0),
         _ => natural_w,
@@ -918,8 +894,6 @@ fn draw_button(b: &Button, pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, ctx:
         _ => h,
     };
 
-    // La zona clicable se registra antes que los hijos: su índice
-    // coincide con `id` y un botón anidado tiene prioridad sobre este.
     ctx.hits.push(Hit {
         x,
         y,
@@ -928,9 +902,19 @@ fn draw_button(b: &Button, pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, ctx:
         command: b.command.clone(),
         on_click: b.on_click.clone(),
         on_right_click: b.on_right_click.clone(),
+        drag_index: b.drag_index,
     });
 
-    let bg = if ctx.pressed == Some(id) {
+    let is_being_dragged = ctx.dragging_hit == Some(id);
+    let draw_x = if is_being_dragged {
+        ctx.drag_pointer_x
+            .map(|px| px - bw / 2.0)
+            .unwrap_or(x)
+    } else {
+        x
+    };
+
+    let bg = if is_being_dragged || ctx.pressed == Some(id) {
         b.pressed_color
     } else if ctx.hover == Some(id) {
         b.hover_color
@@ -938,10 +922,23 @@ fn draw_button(b: &Button, pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, ctx:
         b.color
     };
 
-    fill_rounded_rect(pm, x, y, bw, bh, b.radius, bg);
+    fill_rounded_rect(pm, draw_x, y, bw, bh, b.radius, bg);
+
+    if is_being_dragged {
+        stroke_rounded_rect(
+            pm,
+            draw_x,
+            y,
+            bw,
+            bh,
+            b.radius,
+            [255, 255, 255, 190],
+            1.5,
+        );
+    }
 
     if !b.children.is_empty() {
-        let content_x = x + b.padding;
+        let content_x = draw_x + b.padding;
         let content_y = y + b.padding;
 
         let content_w = (bw - b.padding * 2.0).max(0.0);
@@ -967,12 +964,12 @@ fn draw_button(b: &Button, pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, ctx:
             child_y += child_h;
         }
 
-        draw_absolute_children(&b.children, pm, (x, y, bw, bh), ctx);
+        draw_absolute_children(&b.children, pm, (draw_x, y, bw, bh), ctx);
     } else {
         let content_x = match b.text_align {
-            TextAlign::Left => x + b.padding,
-            TextAlign::Center => x + (bw - l.content_w) / 2.0,
-            TextAlign::Right => x + bw - b.padding - l.content_w,
+            TextAlign::Left => draw_x + b.padding,
+            TextAlign::Center => draw_x + (bw - l.content_w) / 2.0,
+            TextAlign::Right => draw_x + bw - b.padding - l.content_w,
         };
 
         let mut cx = content_x;
@@ -1054,8 +1051,6 @@ fn draw_text_field(
 
     font::draw_text(pm, text, field.size, color, text_x, text_y);
 
-    // Cursor visual básico. Su posición exacta se incorporará
-    // cuando Wayland gestione la posición de inserción.
     if focused {
         let cursor_x = if field.value.is_empty() {
             text_x
@@ -1126,11 +1121,6 @@ fn draw_container(
     }
 }
 
-/// Dibuja los hijos de un contenedor.
-///
-/// `inner` es el área interior (sin padding), donde se acomoda el
-/// flujo normal. `outer` es la caja completa del contenedor, que es
-/// la referencia de los hijos con `position = "absolute"`.
 fn draw_children(
     c: &Container,
     pm: &mut Pixmap,
@@ -1314,8 +1304,6 @@ fn draw_scroll_view(
     );
 }
 
-/// Dibuja el contenido desplazado en una capa temporal y lo recorta
-/// al viewport. También transforma y recorta las zonas interactivas.
 fn draw_scroll_clipped(
     child: &Node,
     pm: &mut Pixmap,
@@ -1347,7 +1335,6 @@ fn draw_scroll_clipped(
         ctx,
     );
 
-    // Convertir y recortar hits al viewport.
     for hit in &mut ctx.hits[start_hits..] {
         hit.x += ox;
         hit.y += oy;
@@ -1403,7 +1390,6 @@ fn draw_clipped(
     let start_hits = ctx.hits.len();
     let start_fields = ctx.text_fields.len();
 
-    // Los hijos absolutos también quedan recortados por el contenedor.
     draw_children(
         c,
         &mut layer,
@@ -1445,8 +1431,6 @@ fn draw_clipped(
     composite_clipped(pm, &layer, (ox, oy, lw, lh), (bx, by, bw, bh), c.radius);
 }
 
-/// Compone una capa temporal sobre el pixmap de destino, recortándola
-/// a una caja rectangular o redondeada.
 fn composite_clipped(
     pm: &mut Pixmap,
     layer: &Pixmap,
@@ -1531,7 +1515,6 @@ fn layout_linear(
     horizontal: bool,
     ctx: &mut DrawCtx,
 ) {
-    // Los nodos absolutos no participan en el flujo.
     let flow: Vec<&Node> = c
         .children
         .iter()
@@ -1546,7 +1529,6 @@ fn layout_linear(
 
     let (main_avail, cross_avail) = if horizontal { (iw, ih) } else { (ih, iw) };
 
-    // Cada elemento conserva su espacio original.
     let mut slots: Vec<(Option<f32>, f32)> = Vec::with_capacity(n);
 
     for child in flow.iter().copied() {
@@ -1597,6 +1579,21 @@ fn layout_linear(
         0.0
     };
 
+    let next_hit_start = ctx.hits.len();
+
+    struct LinearItem<'a> {
+        child: &'a Node,
+        hit_idx: usize,
+        cx: f32,
+        cy: f32,
+        cw: f32,
+        ch: f32,
+        drag_idx: Option<usize>,
+    }
+
+    let mut items: Vec<LinearItem<'_>> = Vec::with_capacity(n);
+    let mut running_hit_idx = next_hit_start;
+
     for (child, (main_opt, cross)) in flow.iter().copied().zip(&slots) {
         let main = main_opt.unwrap_or(flex_size);
 
@@ -1613,9 +1610,92 @@ fn layout_linear(
             (ix + cross_off, iy + pos, cross_size, main)
         };
 
-        draw(child, pm, cx, cy, cw, ch, ctx);
+        let drag_idx = match child {
+            Node::Button(b) => b.drag_index,
+            _ => None,
+        };
+
+        let hit_idx = running_hit_idx;
+        if matches!(child, Node::Button(_)) {
+            running_hit_idx += 1;
+        }
+
+        items.push(LinearItem {
+            child,
+            hit_idx,
+            cx,
+            cy,
+            cw,
+            ch,
+            drag_idx,
+        });
 
         pos += main + c.gap + extra_gap;
+    }
+
+    let mut indicator_x: Option<f32> = None;
+
+    if horizontal {
+        if let (Some(drag_hit_idx), Some(raw_target_slot)) =
+            (ctx.dragging_hit, ctx.drag_target_slot)
+        {
+            let draggable_positions: Vec<usize> = items
+                .iter()
+                .enumerate()
+                .filter_map(|(i, item)| item.drag_idx.map(|_| i))
+                .collect();
+
+            if !draggable_positions.is_empty() {
+                let target_slot = raw_target_slot.min(draggable_positions.len() - 1);
+
+                if let Some(dragged_item_pos) = draggable_positions
+                    .iter()
+                    .position(|&i| items[i].hit_idx == drag_hit_idx)
+                {
+                    let target_item = &items[draggable_positions[target_slot]];
+                    indicator_x = if target_slot >= dragged_item_pos {
+                        Some(target_item.cx + target_item.cw + c.gap * 0.5)
+                    } else {
+                        Some(target_item.cx - c.gap * 0.5)
+                    };
+                }
+            }
+        }
+    }
+
+    let mut dragged_item: Option<LinearItem<'_>> = None;
+
+    for item in items {
+        let is_dragged_button = horizontal
+            && item.drag_idx.is_some()
+            && ctx.dragging_hit == Some(item.hit_idx);
+
+        if is_dragged_button {
+            dragged_item = Some(item);
+            continue;
+        }
+
+        draw(item.child, pm, item.cx, item.cy, item.cw, item.ch, ctx);
+    }
+
+    if let Some(ind_x) = indicator_x {
+        fill_rounded_rect(
+            pm,
+            ind_x - 1.5,
+            iy + 4.0,
+            3.0,
+            (ih - 8.0).max(4.0),
+            1.5,
+            [255, 255, 255, 210],
+        );
+    }
+
+    if let Some(item) = dragged_item {
+        let drag_x = ctx
+            .drag_pointer_x
+            .map(|px| px - item.cw / 2.0)
+            .unwrap_or(item.cx);
+        draw(item.child, pm, drag_x, item.cy, item.cw, item.ch, ctx);
     }
 }
 

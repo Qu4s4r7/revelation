@@ -266,6 +266,33 @@ impl Runtime {
         self.text_fields.clone()
     }
 
+    /// Reordena las aplicaciones del dock llamando a `Dock.reorder(from + 1, to + 1)` en Lua.
+    pub fn reorder_dock(&self, from: usize, to: usize) -> bool {
+        if from == to {
+            return false;
+        }
+
+        let res: mlua::Result<bool> = (|| {
+            let dock_api: Table = match self._lua.globals().get("Dock")? {
+                Value::Table(t) => t,
+                _ => return Ok(false),
+            };
+            let reorder_fn: Function = match dock_api.get("reorder")? {
+                Value::Function(f) => f,
+                _ => return Ok(false),
+            };
+            reorder_fn.call::<bool>((from + 1, to + 1))
+        })();
+
+        match res {
+            Ok(changed) => changed,
+            Err(error) => {
+                eprintln!("[rshell:dock] Error en Dock.reorder: {error}");
+                false
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn setup(
         lua: &Lua,
@@ -394,26 +421,6 @@ impl Runtime {
     }
 
     /// Ejecuta el callback `on_key` de una ventana.
-    ///
-    /// El callback recibe el nombre de la tecla como String.
-    ///
-    /// Ejemplo en Lua:
-    ///
-    /// on_key = function(key)
-    ///     if key == "Escape" then
-    ///         Window.close("launcher")
-    ///     elseif key == "Left" then
-    ///         -- Mover selección a la izquierda.
-    ///     elseif key == "a" then
-    ///         -- Procesar una tecla de texto.
-    ///     end
-    /// end
-    ///
-    /// Devuelve true cuando la ventana tiene un callback `on_key`.
-    ///
-    /// También devuelve true si el callback produce un error:
-    /// la tecla ya fue entregada al callback y no debe ejecutarse
-    /// además como una acción predeterminada de Wayland.
     pub fn handle_window_key(&self, name: &str, key: &str) -> bool {
         let Some(callback) = self
             .windows
@@ -534,12 +541,10 @@ impl Runtime {
 
     // ---------- Control de ventanas ----------
 
-    /// Extrae las solicitudes pendientes para que Wayland las ejecute.
     pub fn take_window_requests(&self) -> Vec<WindowRequest> {
         std::mem::take(&mut self.window.borrow_mut().requests)
     }
 
-    /// Actualiza el estado real de una ventana desde Wayland.
     pub fn set_window_open(&self, name: &str, open: bool) {
         let mut state = self.window.borrow_mut();
 
@@ -550,7 +555,6 @@ impl Runtime {
         }
     }
 
-    /// Comprueba si una ventana está abierta.
     pub fn is_window_open(&self, name: &str) -> bool {
         self.window.borrow().open.contains(name)
     }
@@ -558,12 +562,6 @@ impl Runtime {
 
 // ---------- Estado persistente de TextField ----------
 
-/// Sincroniza el estado de los campos de texto con el árbol.
-///
-/// Si el campo ya existe en el almacenamiento, su valor almacenado
-/// reemplaza el valor inicial declarado en Lua.
-///
-/// Si es la primera vez que aparece, guarda su valor inicial.
 fn sync_text_field_values(node: &mut Node, values: &Rc<RefCell<HashMap<String, String>>>) {
     match node {
         Node::TextField(field) => {
@@ -601,7 +599,6 @@ fn sync_text_field_values(node: &mut Node, values: &Rc<RefCell<HashMap<String, S
             sync_text_field_values(&mut scroll.child, values);
         }
 
-        // Un nodo con `position = "absolute"` envuelve a otro nodo.
         Node::Absolute(absolute) => {
             sync_text_field_values(&mut absolute.node, values);
         }
@@ -612,16 +609,9 @@ fn sync_text_field_values(node: &mut Node, values: &Rc<RefCell<HashMap<String, S
 
 // ---------- API Input de Lua ----------
 
-/// Registra la API global Input.
-///
-/// Lua:
-///     Input.get("launcher-search")
-///     Input.set("launcher-search", "firefox")
-///     Input.clear("launcher-search")
 fn register_input(lua: &Lua, values: Rc<RefCell<HashMap<String, String>>>) -> mlua::Result<()> {
     let api = lua.create_table()?;
 
-    // Input.get(id)
     {
         let values = values.clone();
 
@@ -632,7 +622,6 @@ fn register_input(lua: &Lua, values: Rc<RefCell<HashMap<String, String>>>) -> ml
         api.set("get", function)?;
     }
 
-    // Input.set(id, value)
     {
         let values = values.clone();
 
@@ -644,7 +633,6 @@ fn register_input(lua: &Lua, values: Rc<RefCell<HashMap<String, String>>>) -> ml
         api.set("set", function)?;
     }
 
-    // Input.clear(id)
     {
         let values = values.clone();
 
@@ -656,7 +644,6 @@ fn register_input(lua: &Lua, values: Rc<RefCell<HashMap<String, String>>>) -> ml
         api.set("clear", function)?;
     }
 
-    // Input.has(id)
     {
         let values = values.clone();
 
@@ -681,7 +668,6 @@ fn register_hyprland(lua: &Lua, snapshot: Rc<RefCell<HyprlandSnapshot>>) -> mlua
         update_hyprland_table(lua, &api, &data)?;
     }
 
-    // Hyprland.update()
     {
         let snapshot = snapshot.clone();
         let api_table = api.clone();
@@ -706,7 +692,6 @@ fn register_hyprland(lua: &Lua, snapshot: Rc<RefCell<HyprlandSnapshot>>) -> mlua
         api.set("update", update)?;
     }
 
-    // Hyprland.getWindow(address)
     {
         let snapshot = snapshot.clone();
 
@@ -722,7 +707,6 @@ fn register_hyprland(lua: &Lua, snapshot: Rc<RefCell<HyprlandSnapshot>>) -> mlua
         api.set("getWindow", function)?;
     }
 
-    // Hyprland.focusWindow(address)
     {
         let function = lua.create_function(move |_, address: String| {
             HyprlandSnapshot::focus_window(&address).map_err(mlua::Error::runtime)?;
@@ -733,7 +717,6 @@ fn register_hyprland(lua: &Lua, snapshot: Rc<RefCell<HyprlandSnapshot>>) -> mlua
         api.set("focusWindow", function)?;
     }
 
-    // Hyprland.getWorkspace(id)
     {
         let snapshot = snapshot.clone();
 
@@ -749,7 +732,6 @@ fn register_hyprland(lua: &Lua, snapshot: Rc<RefCell<HyprlandSnapshot>>) -> mlua
         api.set("getWorkspace", function)?;
     }
 
-    // Hyprland.biggestWindowForWorkspace(id)
     {
         let snapshot = snapshot.clone();
 
@@ -765,7 +747,6 @@ fn register_hyprland(lua: &Lua, snapshot: Rc<RefCell<HyprlandSnapshot>>) -> mlua
         api.set("biggestWindowForWorkspace", function)?;
     }
 
-    // Hyprland.focusWorkspace(id)
     {
         let function = lua.create_function(move |_, id: i64| {
             HyprlandSnapshot::focus_workspace(id).map_err(mlua::Error::runtime)?;
@@ -780,6 +761,7 @@ fn register_hyprland(lua: &Lua, snapshot: Rc<RefCell<HyprlandSnapshot>>) -> mlua
 
     Ok(())
 }
+
 fn update_hyprland_table(
     lua: &Lua,
     table: &Table,
@@ -931,7 +913,6 @@ fn register_network(lua: &Lua, service: NetworkService) -> mlua::Result<()> {
 
     update_network_table(lua, &api, &service.snapshot())?;
 
-    // Network.update()
     {
         let service = service.clone();
         let api_table = api.clone();
@@ -945,7 +926,6 @@ fn register_network(lua: &Lua, service: NetworkService) -> mlua::Result<()> {
         api.set("update", update)?;
     }
 
-    // Network.refresh()
     {
         let service = service.clone();
 
@@ -957,7 +937,6 @@ fn register_network(lua: &Lua, service: NetworkService) -> mlua::Result<()> {
         api.set("refresh", refresh)?;
     }
 
-    // Network.enableWifi(enabled)
     {
         let service = service.clone();
 
@@ -970,7 +949,6 @@ fn register_network(lua: &Lua, service: NetworkService) -> mlua::Result<()> {
         api.set("enableWifi", function)?;
     }
 
-    // Network.toggleWifi()
     {
         let service = service.clone();
 
@@ -983,7 +961,6 @@ fn register_network(lua: &Lua, service: NetworkService) -> mlua::Result<()> {
         api.set("toggleWifi", function)?;
     }
 
-    // Network.scan()
     {
         let service = service.clone();
 
@@ -995,7 +972,6 @@ fn register_network(lua: &Lua, service: NetworkService) -> mlua::Result<()> {
         api.set("scan", function)?;
     }
 
-    // Network.connect(ssid, password)
     {
         let service = service.clone();
 
@@ -1011,7 +987,6 @@ fn register_network(lua: &Lua, service: NetworkService) -> mlua::Result<()> {
         api.set("connect", function)?;
     }
 
-    // Network.disconnect()
     {
         let service = service.clone();
 
@@ -1024,7 +999,6 @@ fn register_network(lua: &Lua, service: NetworkService) -> mlua::Result<()> {
         api.set("disconnect", function)?;
     }
 
-    // Network.forget(uuid)
     {
         let service = service.clone();
 
@@ -1037,7 +1011,6 @@ fn register_network(lua: &Lua, service: NetworkService) -> mlua::Result<()> {
         api.set("forget", function)?;
     }
 
-    // Network.connectSaved(uuid)
     {
         let function = lua.create_function(move |_, uuid: String| {
             service.connect_saved(&uuid).map_err(mlua::Error::runtime)?;
@@ -1153,7 +1126,6 @@ fn register_applications(lua: &Lua, service: Rc<RefCell<ApplicationsService>>) -
         api.set("count", applications.len())?;
     }
 
-    // Applications.list([query])
     {
         let service = service.clone();
 
@@ -1171,7 +1143,6 @@ fn register_applications(lua: &Lua, service: Rc<RefCell<ApplicationsService>>) -
         api.set("list", function)?;
     }
 
-    // Applications.search(query)
     {
         let service = service.clone();
 
@@ -1183,7 +1154,6 @@ fn register_applications(lua: &Lua, service: Rc<RefCell<ApplicationsService>>) -
         api.set("search", function)?;
     }
 
-    // Applications.get(id)
     {
         let service = service.clone();
 
@@ -1199,7 +1169,6 @@ fn register_applications(lua: &Lua, service: Rc<RefCell<ApplicationsService>>) -
         api.set("get", function)?;
     }
 
-    // Applications.launch(id)
     {
         let service = service.clone();
 
@@ -1212,9 +1181,6 @@ fn register_applications(lua: &Lua, service: Rc<RefCell<ApplicationsService>>) -
         api.set("launch", function)?;
     }
 
-    // Applications.icon(id)
-    // Resuelve el Icon= del .desktop usando el tema configurado y sus herencias.
-    // Devuelve una ruta absoluta o nil si la aplicación no tiene icono/resolución.
     {
         let service = service.clone();
 
@@ -1237,7 +1203,6 @@ fn register_applications(lua: &Lua, service: Rc<RefCell<ApplicationsService>>) -
         api.set("icon", function)?;
     }
 
-    // Applications.refresh()
     {
         let service = service.clone();
         let api_table = api.clone();
@@ -1261,7 +1226,6 @@ fn register_applications(lua: &Lua, service: Rc<RefCell<ApplicationsService>>) -
         api.set("refresh", function)?;
     }
 
-    // Applications.count()
     {
         let service = service.clone();
 
@@ -1270,7 +1234,6 @@ fn register_applications(lua: &Lua, service: Rc<RefCell<ApplicationsService>>) -
         api.set("count", function)?;
     }
 
-    // Applications.contains(id)
     {
         let service = service.clone();
 
@@ -1279,7 +1242,7 @@ fn register_applications(lua: &Lua, service: Rc<RefCell<ApplicationsService>>) -
 
         api.set("contains", function)?;
     }
-    // Applications.pinned()
+
     {
         let service = service.clone();
 
@@ -1298,7 +1261,6 @@ fn register_applications(lua: &Lua, service: Rc<RefCell<ApplicationsService>>) -
         api.set("pinned", function)?;
     }
 
-    // Applications.isPinned(id)
     {
         let service = service.clone();
 
@@ -1312,7 +1274,6 @@ fn register_applications(lua: &Lua, service: Rc<RefCell<ApplicationsService>>) -
         api.set("isPinned", function)?;
     }
 
-    // Applications.pin(id)
     {
         let service = service.clone();
 
@@ -1323,7 +1284,6 @@ fn register_applications(lua: &Lua, service: Rc<RefCell<ApplicationsService>>) -
         api.set("pin", function)?;
     }
 
-    // Applications.unpin(id)
     {
         let service = service.clone();
 
@@ -1341,12 +1301,9 @@ fn register_applications(lua: &Lua, service: Rc<RefCell<ApplicationsService>>) -
 
 // ---------- API de menús ----------
 
-// ---------- API de menús ----------
-
 fn register_menu(lua: &Lua, state: Rc<RefCell<MenuState>>) -> mlua::Result<()> {
     let api = lua.create_table()?;
 
-    // Menu.open(name)
     {
         let state = state.clone();
 
@@ -1360,7 +1317,6 @@ fn register_menu(lua: &Lua, state: Rc<RefCell<MenuState>>) -> mlua::Result<()> {
         )?;
     }
 
-    // Menu.close()
     {
         let state = state.clone();
 
@@ -1374,7 +1330,6 @@ fn register_menu(lua: &Lua, state: Rc<RefCell<MenuState>>) -> mlua::Result<()> {
         )?;
     }
 
-    // Menu.toggle(name)
     {
         let state = state.clone();
 
@@ -1388,7 +1343,6 @@ fn register_menu(lua: &Lua, state: Rc<RefCell<MenuState>>) -> mlua::Result<()> {
         )?;
     }
 
-    // Menu.isOpen([name])
     {
         let state = state.clone();
 
@@ -1406,8 +1360,6 @@ fn register_menu(lua: &Lua, state: Rc<RefCell<MenuState>>) -> mlua::Result<()> {
         )?;
     }
 
-    // Menu.setContext(id)
-    // Guarda la aplicación seleccionada para el menú contextual.
     {
         let state = state.clone();
 
@@ -1420,8 +1372,6 @@ fn register_menu(lua: &Lua, state: Rc<RefCell<MenuState>>) -> mlua::Result<()> {
         )?;
     }
 
-    // Menu.getContext()
-    // Devuelve el identificador de la aplicación seleccionada.
     {
         let state = state.clone();
 
@@ -1431,7 +1381,6 @@ fn register_menu(lua: &Lua, state: Rc<RefCell<MenuState>>) -> mlua::Result<()> {
         )?;
     }
 
-    // Menu.clearContext()
     {
         let state = state.clone();
 
@@ -1454,7 +1403,6 @@ fn register_menu(lua: &Lua, state: Rc<RefCell<MenuState>>) -> mlua::Result<()> {
 fn register_window(lua: &Lua, state: Rc<RefCell<WindowState>>) -> mlua::Result<()> {
     let api = lua.create_table()?;
 
-    // Window.open(name)
     {
         let state = state.clone();
 
@@ -1468,7 +1416,6 @@ fn register_window(lua: &Lua, state: Rc<RefCell<WindowState>>) -> mlua::Result<(
         )?;
     }
 
-    // Window.close(name)
     {
         let state = state.clone();
 
@@ -1482,7 +1429,6 @@ fn register_window(lua: &Lua, state: Rc<RefCell<WindowState>>) -> mlua::Result<(
         )?;
     }
 
-    // Window.toggle(name)
     {
         let state = state.clone();
 
@@ -1499,7 +1445,6 @@ fn register_window(lua: &Lua, state: Rc<RefCell<WindowState>>) -> mlua::Result<(
         )?;
     }
 
-    // Window.isOpen(name)
     {
         let state = state.clone();
 
@@ -1782,8 +1727,6 @@ fn parse_children(t: &Table) -> mlua::Result<Vec<Node>> {
 
 // ---------- Posicionamiento absoluto ----------
 
-/// Lee un desplazamiento (`top`, `right`, `bottom`, `left` o `inset`):
-/// un número en píxeles o un porcentaje como "50%".
 fn parse_offset(t: &Table, key: &str) -> mlua::Result<Option<Offset>> {
     let Some(s) = t.get::<Option<String>>(key)? else {
         return Ok(None);
@@ -1810,11 +1753,6 @@ fn parse_offset(t: &Table, key: &str) -> mlua::Result<Option<Offset>> {
         .map_err(|_| bad())
 }
 
-/// Convierte un componente Lua en un nodo Rust.
-///
-/// Si el componente declara `position = "absolute"`, el nodo se envuelve
-/// en un `AbsoluteNode`: sale del flujo de su padre y se coloca con
-/// `top`, `right`, `bottom`, `left` (o `inset`) respecto a la caja del padre.
 fn parse_node(t: &Table) -> mlua::Result<Node> {
     let node = parse_node_kind(t)?;
 
@@ -1897,6 +1835,11 @@ fn parse_button(t: &Table) -> mlua::Result<Node> {
         None => t.get::<Option<Function>>("onRightClick")?,
     };
 
+    let drag_index = t
+        .get::<Option<usize>>("drag_index")?
+        .or(t.get::<Option<usize>>("dragIndex")?)
+        .map(|idx| idx.saturating_sub(1));
+
     let icon = match opt_str(t, "icon")? {
         Some(name) => Some(assets::icon(&name).map_err(mlua::Error::runtime)?),
         None => None,
@@ -1935,6 +1878,7 @@ fn parse_button(t: &Table) -> mlua::Result<Node> {
         command: opt_str(t, "command")?,
         on_click,
         on_right_click,
+        drag_index,
         children,
     }))
 }
@@ -2067,7 +2011,6 @@ fn parse_text_field(t: &Table) -> mlua::Result<Node> {
 
 // ---------- Rutas ----------
 
-/// "~/x.svg" → home. Ruta relativa → ~/.config/rshell.
 fn resolve_path(p: &str) -> PathBuf {
     if let Some(rest) = p.strip_prefix("~/") {
         return PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(rest);
