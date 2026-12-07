@@ -2,20 +2,20 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-/// ~/.config/rshell (respeta XDG_CONFIG_HOME).
+/// ~/.config/revelation (respeta XDG_CONFIG_HOME).
 pub fn dir() -> PathBuf {
     if let Ok(x) = std::env::var("XDG_CONFIG_HOME") {
         if !x.is_empty() {
-            return PathBuf::from(x).join("rshell");
+            return PathBuf::from(x).join("revelation");
         }
     }
 
-    PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config/rshell")
+    PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config/revelation")
 }
 
 // ---------- Configuración inicial ----------
 
-const DEFAULT_SHELL: &str = r##"-- shell.lua: archivo principal.
+const DEFAULT_SHELL: &str = r##"-- revelation.lua: archivo principal.
 return {
   require("modules.bar"),
 }
@@ -45,30 +45,30 @@ return {
   window = {
     layer = "top",
     anchor = "top",
-    height = theme.bar.height,
+    height = config.bar.height,
     exclusive = true,
   },
 
   render = function()
     return Row {
-      margin = theme.bar.margin,
-      padding = theme.bar.padding,
-      gap = theme.bar.gap,
-      background = theme.colors.background,
-      radius = theme.bar.radius,
+      margin = config.bar.margin,
+      padding = config.bar.padding,
+      gap = config.bar.gap,
+      background = config.colors.background,
+      radius = config.bar.radius,
 
       Text {
-        text = "rshell",
-        color = theme.colors.accent,
-        size = theme.font.size
+        text = "revelation",
+        color = config.colors.accent,
+        size = config.font.size
       },
 
       Spacer {},
 
       Text {
-        text = "Hola desde ~/.config/rshell",
-        color = theme.colors.text,
-        size = theme.font.size
+        text = "Hola desde ~/.config/revelation",
+        color = config.colors.text,
+        size = config.font.size
       },
     }
   end,
@@ -90,8 +90,8 @@ fn write_if_missing(path: &Path, content: &str) {
 pub fn ensure_defaults() {
     let d = dir();
 
-    write_if_missing(&d.join("shell.lua"), DEFAULT_SHELL);
-    write_if_missing(&d.join("theme.json"), DEFAULT_THEME);
+    write_if_missing(&d.join("revelation.lua"), DEFAULT_SHELL);
+    write_if_missing(&d.join("config.json"), DEFAULT_THEME);
     write_if_missing(&d.join("modules/bar/init.lua"), DEFAULT_BAR);
 }
 

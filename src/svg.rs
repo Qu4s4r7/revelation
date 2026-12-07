@@ -40,7 +40,7 @@ fn tree(path: &Path) -> Option<Rc<usvg::Tree>> {
         let parsed = match parsed {
             Ok(tree) => Some(Rc::new(tree)),
             Err(error) => {
-                eprintln!("[rshell] SVG {}: {error}", path.display());
+                eprintln!("[revelation] SVG {}: {error}", path.display());
                 None
             }
         };

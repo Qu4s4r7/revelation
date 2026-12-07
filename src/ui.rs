@@ -139,6 +139,7 @@ pub struct Button {
     pub on_click: Option<Function>,
     pub on_right_click: Option<Function>,
     pub drag_index: Option<usize>,
+    pub tooltip: Option<String>,
     pub children: Vec<Node>,
 }
 
@@ -203,6 +204,36 @@ pub struct TextField {
     pub cursor_color: [u8; 4],
 }
 
+pub struct TooltipNode {
+    pub text: String,
+    pub anchor_x: Option<f32>,
+    pub anchor_y: Option<f32>,
+    pub size: f32,
+    pub font: String,
+    pub padding_x: f32,
+    pub padding_y: f32,
+    pub radius: f32,
+    pub arrow_width: f32,
+    pub arrow_height: f32,
+    pub background: [u8; 4],
+    pub text_color: [u8; 4],
+}
+
+pub struct PendingTooltip {
+    pub text: String,
+    pub anchor_x: f32,
+    pub anchor_y: f32,
+    pub size: f32,
+    pub font: String,
+    pub padding_x: f32,
+    pub padding_y: f32,
+    pub radius: f32,
+    pub arrow_width: f32,
+    pub arrow_height: f32,
+    pub background: [u8; 4],
+    pub text_color: [u8; 4],
+}
+
 pub enum Node {
     Text {
         text: String,
@@ -225,6 +256,7 @@ pub enum Node {
     Grid(Grid),
     ScrollView(ScrollView),
     TextField(TextField),
+    Tooltip(TooltipNode),
     Absolute(AbsoluteNode),
 }
 
@@ -238,6 +270,7 @@ impl Node {
             Node::Grid(grid) => (grid.width, grid.height),
             Node::ScrollView(scroll) => (scroll.width, scroll.height),
             Node::TextField(field) => (field.width, field.height),
+            Node::Tooltip(_) => (Dim::Auto, Dim::Auto),
             Node::Absolute(absolute) => absolute.node.dims(),
             _ => (Dim::Auto, Dim::Auto),
         }
@@ -342,6 +375,7 @@ pub struct DrawCtx {
     pub dragging_hit: Option<usize>,
     pub drag_pointer_x: Option<f32>,
     pub drag_target_slot: Option<usize>,
+    pub pending_tooltip: Option<PendingTooltip>,
 }
 
 // ---------- Colores ----------
@@ -567,6 +601,8 @@ pub fn measure_in(node: &Node, aw: Option<f32>, ah: Option<f32>) -> (f32, f32) {
 
         Node::Absolute(_) => (0.0, 0.0),
 
+        Node::Tooltip(_) => (0.0, 0.0),
+
         Node::Button(b) => {
             let l = button_layout(b);
 
@@ -656,6 +692,24 @@ pub fn draw_root(node: &Node, pm: &mut Pixmap, w: f32, h: f32, ctx: &mut DrawCtx
     let rh = if dh == Dim::Auto { h } else { mh };
 
     draw(node, pm, 0.0, 0.0, rw, rh, ctx);
+
+    if let Some(tip) = ctx.pending_tooltip.take() {
+        draw_tooltip_callout(
+            pm,
+            &tip.text,
+            tip.anchor_x,
+            tip.anchor_y,
+            tip.size,
+            &tip.font,
+            tip.padding_x,
+            tip.padding_y,
+            tip.radius,
+            tip.arrow_width,
+            tip.arrow_height,
+            tip.background,
+            tip.text_color,
+        );
+    }
 }
 
 pub fn draw(node: &Node, pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, ctx: &mut DrawCtx) {
@@ -664,6 +718,27 @@ pub fn draw(node: &Node, pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, ctx: &
 
         Node::Absolute(absolute) => {
             draw(&absolute.node, pm, x, y, w, h, ctx);
+        }
+
+        Node::Tooltip(tip) => {
+            let anchor_x = tip.anchor_x.unwrap_or(x + w * 0.5);
+            let anchor_y = tip.anchor_y.unwrap_or(y);
+
+            draw_tooltip_callout(
+                pm,
+                &tip.text,
+                anchor_x,
+                anchor_y,
+                tip.size,
+                &tip.font,
+                tip.padding_x,
+                tip.padding_y,
+                tip.radius,
+                tip.arrow_width,
+                tip.arrow_height,
+                tip.background,
+                tip.text_color,
+            );
         }
 
         Node::Text {
@@ -731,6 +806,110 @@ pub fn draw(node: &Node, pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, ctx: &
             draw_text_field(field, pm, x, y, w, h, ctx);
         }
     }
+}
+
+// ---------- Tooltip con flecha inferior ----------
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_tooltip_callout(
+    pm: &mut Pixmap,
+    text: &str,
+    anchor_x: f32,
+    anchor_y: f32,
+    size: f32,
+    font_family: &str,
+    padding_x: f32,
+    padding_y: f32,
+    radius: f32,
+    arrow_w: f32,
+    arrow_h: f32,
+    bg: [u8; 4],
+    fg: [u8; 4],
+) {
+    if text.is_empty() {
+        return;
+    }
+
+    let (tw, th) = font::measure_styled(text, size, font_family, 500, false, 0.0);
+    let box_w = (tw + padding_x * 2.0).max(arrow_w + radius * 2.0);
+    let box_h = (th + padding_y * 2.0).max(size + padding_y * 2.0);
+    let total_h = box_h + arrow_h;
+
+    let max_w = pm.width() as f32;
+    let margin = 4.0_f32.min(max_w * 0.1);
+
+    let box_x = (anchor_x - box_w * 0.5)
+        .max(margin)
+        .min((max_w - margin - box_w).max(margin));
+    let box_y = (anchor_y - total_h).max(0.0);
+
+    let r = radius.min(box_w * 0.5).min(box_h * 0.5).max(0.0);
+    let k = 0.5523 * r;
+
+    let tip_x = anchor_x.clamp(box_x + r + arrow_w * 0.5, box_x + box_w - r - arrow_w * 0.5);
+    let half_arrow = arrow_w * 0.5;
+    let base_y = box_y + box_h;
+    let tip_y = base_y + arrow_h;
+
+    let mut pb = PathBuilder::new();
+    pb.move_to(box_x + r, box_y);
+    pb.line_to(box_x + box_w - r, box_y);
+    pb.cubic_to(
+        box_x + box_w - r + k,
+        box_y,
+        box_x + box_w,
+        box_y + r - k,
+        box_x + box_w,
+        box_y + r,
+    );
+    pb.line_to(box_x + box_w, base_y - r);
+    pb.cubic_to(
+        box_x + box_w,
+        base_y - r + k,
+        box_x + box_w - r + k,
+        base_y,
+        box_x + box_w - r,
+        base_y,
+    );
+
+    pb.line_to((tip_x + half_arrow).min(box_x + box_w - r), base_y);
+    pb.line_to(tip_x, tip_y);
+    pb.line_to((tip_x - half_arrow).max(box_x + r), base_y);
+
+    pb.line_to(box_x + r, base_y);
+    pb.cubic_to(
+        box_x + r - k,
+        base_y,
+        box_x,
+        base_y - r + k,
+        box_x,
+        base_y - r,
+    );
+    pb.line_to(box_x, box_y + r);
+    pb.cubic_to(box_x, box_y + r - k, box_x + r - k, box_y, box_x + r, box_y);
+    pb.close();
+
+    if let Some(path) = pb.finish() {
+        let mut paint = Paint::default();
+        paint.set_color_rgba8(bg[0], bg[1], bg[2], bg[3]);
+        paint.anti_alias = true;
+        pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+
+    let text_x = box_x + (box_w - tw) * 0.5;
+    let text_y = box_y + (box_h - th) * 0.5;
+    font::draw_text_styled(
+        pm,
+        text,
+        size,
+        fg,
+        text_x,
+        text_y,
+        font_family,
+        500,
+        false,
+        0.0,
+    );
 }
 
 // ---------- Posicionamiento absoluto ----------
@@ -907,9 +1086,7 @@ fn draw_button(b: &Button, pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, ctx:
 
     let is_being_dragged = ctx.dragging_hit == Some(id);
     let draw_x = if is_being_dragged {
-        ctx.drag_pointer_x
-            .map(|px| px - bw / 2.0)
-            .unwrap_or(x)
+        ctx.drag_pointer_x.map(|px| px - bw / 2.0).unwrap_or(x)
     } else {
         x
     };
@@ -923,6 +1100,27 @@ fn draw_button(b: &Button, pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, ctx:
     };
 
     fill_rounded_rect(pm, draw_x, y, bw, bh, b.radius, bg);
+
+    if ctx.hover == Some(id) && !is_being_dragged && ctx.dragging_hit.is_none() {
+        if let Some(label) = &b.tooltip {
+            if !label.is_empty() {
+                ctx.pending_tooltip = Some(PendingTooltip {
+                    text: label.clone(),
+                    anchor_x: draw_x + bw * 0.5,
+                    anchor_y: y - 8.0,
+                    size: 13.0,
+                    font: b.font.clone(),
+                    padding_x: 12.0,
+                    padding_y: 8.0,
+                    radius: 8.0,
+                    arrow_width: 10.0,
+                    arrow_height: 6.0,
+                    background: [24, 24, 28, 242],
+                    text_color: [245, 248, 250, 255],
+                });
+            }
+        }
+    }
 
     if is_being_dragged {
         stroke_rounded_rect(

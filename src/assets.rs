@@ -27,9 +27,9 @@ pub fn root() -> PathBuf {
     config::dir().join("assets")
 }
 
-/// Obtiene el tema de iconos configurado en theme.json.
+/// Obtiene el tema de iconos configurado en config.json.
 pub fn icon_theme() -> String {
-    let path = config::dir().join("theme.json");
+    let path = config::dir().join("config.json");
 
     let Ok(content) = fs::read_to_string(path) else {
         return "hicolor".into();

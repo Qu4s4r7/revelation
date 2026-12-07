@@ -8,7 +8,7 @@ use mlua::{Function, Lua, Table, Value};
 
 use crate::ui::{
     self, AbsoluteNode, Align, Button, Container, Dim, Grid, ImageFit, ImageNode, Justify, Kind,
-    Node, Offset, ScrollView, SvgNode, TextAlign, TextField,
+    Node, Offset, ScrollView, SvgNode, TextAlign, TextField, TooltipNode,
 };
 
 use crate::services::applications::{Application, ApplicationsService};
@@ -25,6 +25,8 @@ pub struct WindowCfg {
     pub anchor: String,
     pub width: u32,
     pub height: u32,
+    pub exclusive_width: Option<u32>,
+    pub exclusive_height: Option<u32>,
     pub exclusive: bool,
     pub interactive: bool,
     pub live: bool,
@@ -37,6 +39,8 @@ impl Default for WindowCfg {
             anchor: "top".into(),
             width: 0,
             height: 48,
+            exclusive_width: None,
+            exclusive_height: None,
             exclusive: true,
             interactive: true,
             live: true,
@@ -167,6 +171,7 @@ Spacer = node("spacer")
 Button = node("button")
 Svg = node("svg")
 Image = node("image")
+Tooltip = node("tooltip")
 
 Grid = node("grid")
 ScrollView = node("scroll_view")
@@ -187,7 +192,7 @@ impl Runtime {
     /// Carga la configuración conservando el almacenamiento
     /// compartido de los TextField.
     ///
-    /// Se utiliza al recargar shell.lua para no perder
+    /// Se utiliza al recargar revelation.lua para no perder
     /// los valores que el usuario haya escrito.
     pub fn load_with_text_fields(
         battery: &BatteryService,
@@ -207,7 +212,7 @@ impl Runtime {
             let errors = hyprland.borrow_mut().update_all();
 
             for error in errors {
-                eprintln!("[rshell:hyprland] {error}");
+                eprintln!("[revelation:hyprland] {error}");
             }
         }
 
@@ -235,7 +240,7 @@ impl Runtime {
             },
 
             Err(error) => {
-                eprintln!("[rshell] error en la config:\n{error}");
+                eprintln!("[revelation] error en la config:\n{error}");
 
                 Runtime {
                     _lua: lua,
@@ -287,7 +292,7 @@ impl Runtime {
         match res {
             Ok(changed) => changed,
             Err(error) => {
-                eprintln!("[rshell:dock] Error en Dock.reorder: {error}");
+                eprintln!("[revelation:dock] Error en Dock.reorder: {error}");
                 false
             }
         }
@@ -313,8 +318,10 @@ impl Runtime {
 
         package.set("path", format!("{d}/?.lua;{d}/?/init.lua;{old}"))?;
 
-        // 2. Tema.
-        lua.globals().set("theme", load_theme(lua)?)?;
+        // 2. Configuración / Tema.
+        let cfg_value = load_theme(lua)?;
+        lua.globals().set("config", cfg_value.clone())?;
+        lua.globals().set("theme", cfg_value)?;
 
         // 3. Constructores.
         lua.load(PRELUDE).set_name("prelude").exec()?;
@@ -328,8 +335,8 @@ impl Runtime {
         register_window(lua, window)?;
         register_input(lua, text_fields)?;
 
-        // 5. shell.lua.
-        let path = dir.join("shell.lua");
+        // 5. revelation.lua.
+        let path = dir.join("revelation.lua");
 
         let code = fs::read_to_string(&path)
             .map_err(|e| mlua::Error::runtime(format!("no pude leer {}: {e}", path.display())))?;
@@ -388,7 +395,7 @@ impl Runtime {
 
         if windows.is_empty() {
             return Err(mlua::Error::runtime(
-                "shell.lua necesita al menos una ventana que no sea popup",
+                "revelation.lua necesita al menos una ventana que no sea popup",
             ));
         }
 
@@ -433,7 +440,7 @@ impl Runtime {
 
         if let Err(error) = callback.call::<()>(key) {
             eprintln!(
-                "[rshell] error en on_key de la ventana `{name}` \
+                "[revelation] error en on_key de la ventana `{name}` \
                  al procesar la tecla `{key}`:\n{error}"
             );
         }
@@ -452,8 +459,8 @@ impl Runtime {
 
             for error in errors.sequence_values::<String>() {
                 match error {
-                    Ok(error) => eprintln!("[rshell:hyprland] {error}"),
-                    Err(error) => eprintln!("[rshell:hyprland] {error}"),
+                    Ok(error) => eprintln!("[revelation:hyprland] {error}"),
+                    Err(error) => eprintln!("[revelation:hyprland] {error}"),
                 }
             }
 
@@ -461,7 +468,7 @@ impl Runtime {
         })();
 
         if let Err(error) = result {
-            eprintln!("[rshell:hyprland] No se pudo actualizar el estado: {error}");
+            eprintln!("[revelation:hyprland] No se pudo actualizar el estado: {error}");
         }
     }
 
@@ -470,7 +477,7 @@ impl Runtime {
             let snapshot = self.battery.snapshot();
 
             if let Err(error) = update_battery_table(&self._lua, &api, &snapshot) {
-                eprintln!("[rshell:battery] {error}");
+                eprintln!("[revelation:battery] {error}");
             }
         }
     }
@@ -480,7 +487,7 @@ impl Runtime {
             let snapshot = self.network.snapshot();
 
             if let Err(error) = update_network_table(&self._lua, &api, &snapshot) {
-                eprintln!("[rshell:network] {error}");
+                eprintln!("[revelation:network] {error}");
             }
         }
     }
@@ -500,7 +507,7 @@ impl Runtime {
             }
 
             Err(error) => {
-                eprintln!("[rshell] error en {kind} `{name}`:\n{error}");
+                eprintln!("[revelation] error en {kind} `{name}`:\n{error}");
                 error_node(&first_line(&error.to_string()))
             }
         }
@@ -1481,6 +1488,20 @@ fn parse_window(w: Option<&Table>, name: &str) -> mlua::Result<WindowCfg> {
             window.height = v;
         }
 
+        if let Some(v) = w
+            .get::<Option<u32>>("exclusiveWidth")?
+            .or(w.get::<Option<u32>>("exclusive_width")?)
+        {
+            window.exclusive_width = Some(v);
+        }
+
+        if let Some(v) = w
+            .get::<Option<u32>>("exclusiveHeight")?
+            .or(w.get::<Option<u32>>("exclusive_height")?)
+        {
+            window.exclusive_height = Some(v);
+        }
+
         if let Some(v) = w.get::<Option<bool>>("exclusive")? {
             window.exclusive = v;
         }
@@ -1570,7 +1591,7 @@ fn error_node(msg: &str) -> Node {
         align: Align::Center,
         justify: Justify::Start,
         children: vec![Node::text(
-            format!("rshell: {msg}"),
+            format!("revelation: {msg}"),
             14.0,
             [255, 110, 110, 255],
             "sans-serif".into(),
@@ -1879,7 +1900,35 @@ fn parse_button(t: &Table) -> mlua::Result<Node> {
         on_click,
         on_right_click,
         drag_index,
+        tooltip: opt_str(t, "tooltip")?,
         children,
+    }))
+}
+
+// ---------- Tooltip ----------
+
+fn parse_tooltip(t: &Table) -> mlua::Result<Node> {
+    Ok(Node::Tooltip(TooltipNode {
+        text: opt_str(t, "text")?.unwrap_or_default(),
+        anchor_x: opt_f32(t, "anchor_x")?.or(opt_f32(t, "anchorX")?),
+        anchor_y: opt_f32(t, "anchor_y")?.or(opt_f32(t, "anchorY")?),
+        size: opt_f32(t, "size")?.unwrap_or(13.0),
+        font: opt_str(t, "font")?.unwrap_or_else(|| "sans-serif".into()),
+        padding_x: opt_f32(t, "padding_x")?
+            .or(opt_f32(t, "paddingX")?)
+            .unwrap_or(10.0),
+        padding_y: opt_f32(t, "padding_y")?
+            .or(opt_f32(t, "paddingY")?)
+            .unwrap_or(5.0),
+        radius: opt_f32(t, "radius")?.unwrap_or(8.0),
+        arrow_width: opt_f32(t, "arrow_width")?
+            .or(opt_f32(t, "arrowWidth")?)
+            .unwrap_or(10.0),
+        arrow_height: opt_f32(t, "arrow_height")?
+            .or(opt_f32(t, "arrowHeight")?)
+            .unwrap_or(6.0),
+        background: opt_color(t, &["background", "color"])?.unwrap_or([24, 24, 28, 242]),
+        text_color: opt_color(t, &["text_color", "textColor"])?.unwrap_or([245, 248, 250, 255]),
     }))
 }
 
@@ -2118,6 +2167,7 @@ fn parse_node_kind(t: &Table) -> mlua::Result<Node> {
         }),
 
         "button" => parse_button(t),
+        "tooltip" => parse_tooltip(t),
         "svg" => parse_svg(t),
         "image" => parse_image(t),
 
@@ -2170,17 +2220,17 @@ fn json_to_lua(lua: &Lua, value: &serde_json::Value) -> mlua::Result<Value> {
     })
 }
 
-// ---------- theme.json → Lua ----------
+// ---------- config.json → Lua ----------
 
 fn load_theme(lua: &Lua) -> mlua::Result<Value> {
-    let path = config::dir().join("theme.json");
+    let path = config::dir().join("config.json");
 
     let Ok(text) = fs::read_to_string(&path) else {
         return Ok(Value::Table(lua.create_table()?));
     };
 
     let json: serde_json::Value = serde_json::from_str(&text)
-        .map_err(|error| mlua::Error::runtime(format!("theme.json inválido: {error}")))?;
+        .map_err(|error| mlua::Error::runtime(format!("config.json inválido: {error}")))?;
 
     json_to_lua(lua, &json)
 }

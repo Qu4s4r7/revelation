@@ -388,7 +388,7 @@ fn listen(snapshot: Arc<RwLock<NetworkSnapshot>>) {
             }
 
             Err(error) => {
-                eprintln!("[rshell:network] {error}");
+                eprintln!("[revelation:network] {error}");
 
                 *snapshot.write().unwrap_or_else(|e| e.into_inner()) = NetworkSnapshot::default();
             }

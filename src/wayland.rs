@@ -173,7 +173,7 @@ impl Win {
     }
 }
 
-/// Una ventana normal de rshell.
+/// Una ventana normal de revelation.
 struct WindowEntry {
     name: String,
     cfg: WindowCfg,
@@ -257,7 +257,7 @@ fn set_empty_input_region(compositor: &CompositorState, surface: &wl_surface::Wl
             surface.set_input_region(Some(region.wl_region()));
         }
         Err(error) => {
-            eprintln!("[rshell:wayland] No se pudo crear la región de entrada: {error}");
+            eprintln!("[revelation:wayland] No se pudo crear la región de entrada: {error}");
         }
     }
 }
@@ -279,7 +279,7 @@ fn create_window(
         qh,
         surface,
         layer_from(&spec.cfg.layer),
-        Some(format!("rshell-{}", spec.name)),
+        Some(format!("revelation:{}", spec.name)),
         None,
     );
 
@@ -288,7 +288,7 @@ fn create_window(
 
     layer.set_size(spec.cfg.width, content_height);
 
-    // La zona exclusiva conserva la altura original.
+    // La zona exclusiva respeta exclusiveHeight / exclusiveWidth si están definidos.
     layer.set_exclusive_zone(exclusive_zone(&spec.cfg));
 
     layer.set_keyboard_interactivity(if spec.cfg.interactive {
@@ -344,9 +344,9 @@ fn exclusive_zone(cfg: &WindowCfg) -> i32 {
     }
 
     if anchor.contains(Anchor::TOP) || anchor.contains(Anchor::BOTTOM) {
-        cfg.height as i32
+        cfg.exclusive_height.unwrap_or(cfg.height) as i32
     } else if anchor.contains(Anchor::LEFT) || anchor.contains(Anchor::RIGHT) {
-        cfg.width as i32
+        cfg.exclusive_width.unwrap_or(cfg.width) as i32
     } else {
         0
     }
@@ -416,7 +416,7 @@ fn spawn_command(cmd: &str) {
             });
         }
         Err(error) => {
-            eprintln!("[rshell] No pude ejecutar `{cmd}`: {error}");
+            eprintln!("[revelation] No pude ejecutar `{cmd}`: {error}");
         }
     }
 }
@@ -426,7 +426,7 @@ fn run_hit(hit: &Hit, button: u32) {
     if button == BTN_RIGHT {
         if let Some(callback) = &hit.on_right_click {
             if let Err(error) = callback.call::<()>(()) {
-                eprintln!("[rshell] Error en on_right_click:\n{error}");
+                eprintln!("[revelation] Error en on_right_click:\n{error}");
             }
         }
 
@@ -443,7 +443,7 @@ fn run_hit(hit: &Hit, button: u32) {
 
     if let Some(callback) = &hit.on_click {
         if let Err(error) = callback.call::<()>(()) {
-            eprintln!("[rshell] Error en on_click:\n{error}");
+            eprintln!("[revelation] Error en on_click:\n{error}");
         }
     }
 }
@@ -474,7 +474,7 @@ fn paint(
     }
 
     let Some(mut pixmap) = Pixmap::new(width, height) else {
-        eprintln!("[rshell] No se pudo crear el Pixmap.");
+        eprintln!("[revelation] No se pudo crear el Pixmap.");
         return PaintResult::empty();
     };
 
@@ -488,6 +488,7 @@ fn paint(
         dragging_hit,
         drag_pointer_x,
         drag_target_slot,
+        pending_tooltip: None,
     };
 
     if let Some(node) = node {
@@ -504,7 +505,7 @@ fn paint(
     ) {
         Ok(result) => result,
         Err(error) => {
-            eprintln!("[rshell] Error creando buffer: {error}");
+            eprintln!("[revelation] Error creando buffer: {error}");
             return PaintResult {
                 hits: ctx.hits,
                 text_fields: ctx.text_fields,
@@ -527,7 +528,7 @@ fn paint(
     surface.damage_buffer(0, 0, width as i32, height as i32);
 
     if let Err(error) = buffer.attach_to(surface) {
-        eprintln!("[rshell] Error adjuntando buffer: {error}");
+        eprintln!("[revelation] Error adjuntando buffer: {error}");
         return PaintResult {
             hits: ctx.hits,
             text_fields: ctx.text_fields,
@@ -762,7 +763,7 @@ pub fn run() {
 
     loop {
         if let Err(error) = event_queue.blocking_dispatch(&mut app) {
-            eprintln!("[rshell:wayland] Error en event loop: {error}");
+            eprintln!("[revelation:wayland] Error en event loop: {error}");
             break;
         }
     }
@@ -970,7 +971,7 @@ impl App {
         }
 
         let Some(spec) = self.runtime.windows().iter().find(|spec| spec.name == name) else {
-            eprintln!("[rshell] No existe una ventana llamada `{name}`.");
+            eprintln!("[revelation] No existe una ventana llamada `{name}`.");
             return;
         };
 
@@ -1100,7 +1101,7 @@ impl App {
             self.sync_windows(&open_windows);
             self.draw_windows();
 
-            eprintln!("[rshell] Configuración recargada.");
+            eprintln!("[revelation] Configuración recargada.");
             return;
         }
 
@@ -1254,7 +1255,7 @@ impl App {
         self.close_popup();
 
         let Some(cfg) = self.runtime.popup_cfg(name) else {
-            eprintln!("[rshell] No existe un menú llamado `{name}`.");
+            eprintln!("[revelation] No existe un menú llamado `{name}`.");
             return;
         };
 
@@ -1267,7 +1268,7 @@ impl App {
             &self.qh,
             catcher_surface,
             Layer::Top,
-            Some("rshell-catcher"),
+            Some("revelation:catcher"),
             None,
         );
 
@@ -1283,7 +1284,7 @@ impl App {
             &self.qh,
             surface,
             layer_from(&cfg.layer),
-            Some(format!("rshell-popup-{name}")),
+            Some(format!("revelation:popup:{name}")),
             None,
         );
 
@@ -1562,7 +1563,7 @@ impl LayerShellHandler for App {
             self.runtime.set_window_open(&entry.name, false);
 
             eprintln!(
-                "[rshell:wayland] El compositor cerró la ventana `{}`.",
+                "[revelation:wayland] El compositor cerró la ventana `{}`.",
                 entry.name
             );
 

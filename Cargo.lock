@@ -1053,6 +1053,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "revelation"
+version = "0.1.0"
+dependencies = [
+ "fontdue",
+ "image",
+ "mlua",
+ "resvg",
+ "serde",
+ "serde_json",
+ "smithay-client-toolkit",
+ "tiny-skia",
+ "zbus",
+]
+
+[[package]]
 name = "rgb"
 version = "0.8.53"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1074,21 +1089,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9da7f59328b09405b181fee1018925fad50f157afb43c0c0f5c522c256dd5907"
 dependencies = [
  "memchr",
-]
-
-[[package]]
-name = "rshell"
-version = "0.1.0"
-dependencies = [
- "fontdue",
- "image",
- "mlua",
- "resvg",
- "serde",
- "serde_json",
- "smithay-client-toolkit",
- "tiny-skia",
- "zbus",
 ]
 
 [[package]]

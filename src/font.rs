@@ -61,7 +61,7 @@ fn load_font(family: &str, weight: u16, italic: bool) -> Option<Font> {
         Ok(font) => Some(font),
         Err(error) => {
             eprintln!(
-                "[rshell:font] No se pudo cargar {} (índice {}): {}",
+                "[revelation:font] No se pudo cargar {} (índice {}): {}",
                 path, collection_index, error
             );
             None

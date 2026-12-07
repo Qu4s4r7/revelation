@@ -99,7 +99,7 @@ fn listen(snapshot: Arc<RwLock<BatterySnapshot>>) {
         let result = listen_upower(&snapshot);
 
         if let Err(error) = result {
-            eprintln!("[rshell:battery] {error}");
+            eprintln!("[revelation:battery] {error}");
 
             *snapshot.write().unwrap_or_else(|e| e.into_inner()) = BatterySnapshot::default();
         }

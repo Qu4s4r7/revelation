@@ -226,10 +226,10 @@ impl ApplicationsService {
 // --------------------------------------------------
 
 fn pinned_apps_path() -> PathBuf {
-    crate::config::dir().join("theme.json")
+    crate::config::dir().join("config.json")
 }
 
-/// Lee dock.pinnedApps desde theme.json.
+/// Lee dock.pinnedApps desde config.json.
 fn read_pinned_apps() -> Result<Vec<String>, String> {
     let path = pinned_apps_path();
 
@@ -246,7 +246,7 @@ fn read_pinned_apps() -> Result<Vec<String>, String> {
     };
 
     let root: Value =
-        serde_json::from_str(&text).map_err(|error| format!("Invalid theme.json: {error}"))?;
+        serde_json::from_str(&text).map_err(|error| format!("Invalid config.json: {error}"))?;
 
     let Some(dock) = root.get("dock") else {
         return Ok(Vec::new());
@@ -264,13 +264,13 @@ fn read_pinned_apps() -> Result<Vec<String>, String> {
         .collect())
 }
 
-/// Escribe dock.pinnedApps sin eliminar el resto de theme.json.
+/// Escribe dock.pinnedApps sin eliminar el resto de config.json.
 fn write_pinned_apps(applications: &[String]) -> Result<(), String> {
     let path = pinned_apps_path();
 
     let mut root: Value = match fs::read_to_string(&path) {
         Ok(text) => {
-            serde_json::from_str(&text).map_err(|error| format!("Invalid theme.json: {error}"))?
+            serde_json::from_str(&text).map_err(|error| format!("Invalid config.json: {error}"))?
         }
 
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Value::Object(Map::new()),
@@ -282,7 +282,7 @@ fn write_pinned_apps(applications: &[String]) -> Result<(), String> {
 
     let root_object = root
         .as_object_mut()
-        .ok_or("theme.json must contain a JSON object")?;
+        .ok_or("config.json must contain a JSON object")?;
 
     let dock = root_object
         .entry("dock")
@@ -290,7 +290,7 @@ fn write_pinned_apps(applications: &[String]) -> Result<(), String> {
 
     let dock_object = dock
         .as_object_mut()
-        .ok_or("theme.json dock must be a JSON object")?;
+        .ok_or("config.json dock must be a JSON object")?;
 
     dock_object.insert(
         "pinnedApps".into(),
@@ -306,8 +306,8 @@ fn write_pinned_apps(applications: &[String]) -> Result<(), String> {
 
     serialized.push('\n');
 
-    // Escritura temporal para evitar dejar theme.json incompleto.
-    let temporary_path = path.with_file_name(format!(".theme.json.{}.tmp", std::process::id()));
+    // Escritura temporal para evitar dejar config.json incompleto.
+    let temporary_path = path.with_file_name(format!(".config.json.{}.tmp", std::process::id()));
 
     let result = (|| -> Result<(), String> {
         let mut file = fs::File::create(&temporary_path).map_err(|error| error.to_string())?;

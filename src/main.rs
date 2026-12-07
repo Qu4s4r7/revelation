@@ -8,6 +8,6 @@ mod ui;
 mod wayland;
 
 fn main() {
-    config::ensure_defaults(); // crea ~/.config/rshell/ la primera vez
+    config::ensure_defaults(); // crea ~/.config/revelation/ la primera vez
     wayland::run();
 }

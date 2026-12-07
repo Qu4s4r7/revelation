@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
 
-/// Eventos que pueden modificar el estado consultado por rshell.
+/// Eventos que pueden modificar el estado consultado por revelation.
 fn is_relevant(event: &str) -> bool {
     let Some((name, _)) = event.split_once(">>") else {
         return false;
@@ -62,7 +62,7 @@ where
         loop {
             let Some(path) = socket_path() else {
                 eprintln!(
-                    "[rshell:hyprland] No se encontraron las variables \
+                    "[revelation:hyprland] No se encontraron las variables \
                      de entorno de Hyprland."
                 );
 
@@ -72,14 +72,14 @@ where
 
             let stream = match UnixStream::connect(&path) {
                 Ok(stream) => {
-                    eprintln!("[rshell:hyprland] Escuchando eventos IPC.");
+                    eprintln!("[revelation:hyprland] Escuchando eventos IPC.");
 
                     stream
                 }
 
                 Err(error) => {
                     eprintln!(
-                        "[rshell:hyprland] No se pudo conectar a {}: {}",
+                        "[revelation:hyprland] No se pudo conectar a {}: {}",
                         path.display(),
                         error
                     );
@@ -100,7 +100,7 @@ where
                     }
 
                     Err(error) => {
-                        eprintln!("[rshell:hyprland] Error leyendo eventos IPC: {}", error);
+                        eprintln!("[revelation:hyprland] Error leyendo eventos IPC: {}", error);
 
                         break;
                     }
@@ -108,7 +108,7 @@ where
             }
 
             eprintln!(
-                "[rshell:hyprland] Conexión IPC cerrada. \
+                "[revelation:hyprland] Conexión IPC cerrada. \
                  Intentando reconectar..."
             );
 
