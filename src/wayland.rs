@@ -1,8 +1,10 @@
 pub mod hyprland;
 
 use std::process::{Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, Region},
@@ -36,19 +38,160 @@ use tiny_skia::Pixmap;
 use crate::config;
 use crate::runtime::{MenuRequest, PopupCfg, Runtime, WindowCfg, WindowRequest, WindowSpec};
 use crate::services::battery::BatteryService;
+use crate::services::bluetooth::BluetoothService;
+use crate::services::datetime::TimeService;
 use crate::services::network::NetworkService;
-use crate::ui::{self, DrawCtx, Hit};
+use crate::services::notifications::NotificationsService;
+use crate::ui::{self, DrawCtx, Hit, SliderHit, SwitchHit};
 
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
 const DRAG_THRESHOLD: f64 = 6.0;
+const SCROLL_STEP_PX: f32 = 32.0;
+const DEFAULT_REPEAT_DELAY_MS: u64 = 450;
+const DEFAULT_REPEAT_RATE_CPS: u64 = 25;
 
 type Rect4 = (f32, f32, f32, f32);
+
+/// Copia clonable de los datos relevantes de un `KeyEvent` para repetición.
+#[derive(Clone)]
+struct RepeatableKey {
+    raw_code: u32,
+    keysym: Keysym,
+    utf8: Option<String>,
+}
+
+impl From<&KeyEvent> for RepeatableKey {
+    fn from(event: &KeyEvent) -> Self {
+        Self {
+            raw_code: event.raw_code,
+            keysym: event.keysym,
+            utf8: event.utf8.clone(),
+        }
+    }
+}
+
+impl RepeatableKey {
+    fn to_event(&self) -> KeyEvent {
+        KeyEvent {
+            time: 0,
+            raw_code: self.raw_code,
+            keysym: self.keysym,
+            utf8: self.utf8.clone(),
+        }
+    }
+}
+
+/// Estado compartido para repetir teclas mantenidas pulsadas.
+struct KeyRepeatState {
+    token: Arc<AtomicU64>,
+    active_key: Arc<Mutex<Option<RepeatableKey>>>,
+    delay_ms: u64,
+    rate_cps: u64,
+    pending: Arc<AtomicBool>,
+}
+
+impl KeyRepeatState {
+    fn new(pending: Arc<AtomicBool>) -> Self {
+        Self {
+            token: Arc::new(AtomicU64::new(0)),
+            active_key: Arc::new(Mutex::new(None)),
+            delay_ms: DEFAULT_REPEAT_DELAY_MS,
+            rate_cps: DEFAULT_REPEAT_RATE_CPS,
+            pending,
+        }
+    }
+
+    fn start(&self, event: &KeyEvent, conn: &Connection, qh: &QueueHandle<App>) {
+        if event.keysym == Keysym::Escape
+            || event.keysym == Keysym::Return
+            || event.keysym == Keysym::KP_Enter
+        {
+            self.stop();
+            return;
+        }
+
+        let token = self.token.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Ok(mut guard) = self.active_key.lock() {
+            *guard = Some(RepeatableKey::from(event));
+        }
+        self.pending.store(false, Ordering::SeqCst);
+
+        if self.rate_cps == 0 {
+            return;
+        }
+
+        let delay = self.delay_ms;
+        let interval_ms = (1000 / self.rate_cps).max(15);
+        let active_key = Arc::clone(&self.active_key);
+        let pending = Arc::clone(&self.pending);
+        let token_arc = Arc::clone(&self.token);
+        let conn = conn.clone();
+        let qh = qh.clone();
+
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(delay));
+
+            loop {
+                if token_arc.load(Ordering::SeqCst) != token {
+                    break;
+                }
+
+                let has_key = active_key
+                    .lock()
+                    .map(|g| g.is_some())
+                    .unwrap_or(false);
+                if !has_key {
+                    break;
+                }
+
+                pending.store(true, Ordering::SeqCst);
+                wake_wayland(&conn, &qh);
+
+                thread::sleep(Duration::from_millis(interval_ms));
+            }
+        });
+    }
+
+    fn stop_code(&self, raw_code: u32) {
+        let should_stop = self
+            .active_key
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|k| k.raw_code == raw_code))
+            .unwrap_or(false);
+
+        if should_stop {
+            self.stop();
+        }
+    }
+
+    fn stop(&self) {
+        self.token.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut guard) = self.active_key.lock() {
+            *guard = None;
+        }
+        self.pending.store(false, Ordering::SeqCst);
+    }
+
+    fn take_pending_event(&self) -> Option<KeyEvent> {
+        if !self.pending.swap(false, Ordering::SeqCst) {
+            return None;
+        }
+
+        self.active_key
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|k| k.to_event()))
+    }
+}
 
 /// Resultado del dibujo de una superficie.
 struct PaintResult {
     hits: Vec<Hit>,
     text_fields: Vec<ui::TextFieldHit>,
+    sliders: Vec<SliderHit>,
+    switches: Vec<SwitchHit>,
     scroll_areas: Vec<ui::ScrollHit>,
 }
 
@@ -57,6 +200,8 @@ impl PaintResult {
         Self {
             hits: Vec::new(),
             text_fields: Vec::new(),
+            sliders: Vec::new(),
+            switches: Vec::new(),
             scroll_areas: Vec::new(),
         }
     }
@@ -67,6 +212,22 @@ struct PointerOutcome {
     dirty: bool,
     click: Option<usize>,
     reorder: Option<(usize, usize)>,
+    slider_change: Option<(SliderHit, f32)>,
+    switch_change: Option<(SwitchHit, bool)>,
+    scroll_delta: Option<(String, f32)>,
+}
+
+impl PointerOutcome {
+    fn none() -> Self {
+        Self {
+            dirty: false,
+            click: None,
+            reorder: None,
+            slider_change: None,
+            switch_change: None,
+            scroll_delta: None,
+        }
+    }
 }
 
 /// Una ventana dibujada con el árbol de componentes.
@@ -77,8 +238,11 @@ struct Win {
     content_height: u32,
     hits: Vec<Hit>,
     text_fields: Vec<ui::TextFieldHit>,
+    sliders: Vec<SliderHit>,
+    switches: Vec<SwitchHit>,
     scroll_areas: Vec<ui::ScrollHit>,
     focused_text: Option<String>,
+    active_slider: Option<usize>,
     hover: Option<usize>,
     pressed: Option<usize>,
     pressed_button: Option<u32>,
@@ -99,8 +263,11 @@ impl Win {
             content_height,
             hits: Vec::new(),
             text_fields: Vec::new(),
+            sliders: Vec::new(),
+            switches: Vec::new(),
             scroll_areas: Vec::new(),
             focused_text: None,
+            active_slider: None,
             hover: None,
             pressed: None,
             pressed_button: None,
@@ -124,6 +291,24 @@ impl Win {
             .map(|field| field.id.clone())
     }
 
+    fn slider_at(&self, pos: (f64, f64)) -> Option<usize> {
+        self.sliders
+            .iter()
+            .rposition(|slider| slider.contains(pos.0, pos.1))
+    }
+
+    fn switch_at(&self, pos: (f64, f64)) -> Option<usize> {
+        self.switches
+            .iter()
+            .rposition(|sw| sw.contains(pos.0, pos.1))
+    }
+
+    fn scroll_area_at(&self, pos: (f64, f64)) -> Option<&ui::ScrollHit> {
+        self.scroll_areas
+            .iter()
+            .rfind(|area| area.contains(pos.0, pos.1))
+    }
+
     fn set_focus_from_pointer(&mut self, pos: (f64, f64)) -> bool {
         let new_focus = self.text_field_at(pos);
 
@@ -140,6 +325,7 @@ impl Win {
         self.pressed = None;
         self.pressed_button = None;
         self.clicked_button = None;
+        self.active_slider = None;
         self.pointer_position = None;
         self.press_position = None;
         self.dragging = None;
@@ -156,7 +342,6 @@ impl Win {
             .collect();
     }
 
-    /// Devuelve el índice 0-based de la ranura destino según `pointer_x`.
     fn compute_drag_slot(&self, pointer_x: f32) -> Option<usize> {
         if self.drag_slots.is_empty() {
             return None;
@@ -211,9 +396,16 @@ struct App {
     runtime: Runtime,
     battery: BatteryService,
     network: NetworkService,
+    bluetooth: BluetoothService,
+    datetime: TimeService,
+    notifications: NotificationsService,
 
     reload: Arc<AtomicBool>,
     hyprland_dirty: Arc<AtomicBool>,
+    network_dirty: Arc<AtomicBool>,
+    bluetooth_dirty: Arc<AtomicBool>,
+    notifications_dirty: Arc<AtomicBool>,
+    key_repeat: Arc<KeyRepeatState>,
 
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
@@ -221,7 +413,6 @@ struct App {
     keyboard_focus: Option<wl_surface::WlSurface>,
 }
 
-/// Convierte el nombre de la capa a Layer.
 fn layer_from(s: &str) -> Layer {
     match s {
         "background" => Layer::Background,
@@ -231,7 +422,6 @@ fn layer_from(s: &str) -> Layer {
     }
 }
 
-/// Convierte un anclaje de ventana en Anchor.
 fn anchor_from(s: &str) -> Anchor {
     match s {
         "all" | "fill" | "fullscreen" => {
@@ -250,7 +440,6 @@ fn anchor_from(s: &str) -> Anchor {
     }
 }
 
-/// Hace que una superficie no reciba eventos de mouse ni de touch.
 fn set_empty_input_region(compositor: &CompositorState, surface: &wl_surface::WlSurface) {
     match Region::new(compositor) {
         Ok(region) => {
@@ -262,7 +451,6 @@ fn set_empty_input_region(compositor: &CompositorState, surface: &wl_surface::Wl
     }
 }
 
-/// Crea la superficie de una ventana a partir de su especificación.
 fn create_window(
     compositor: &CompositorState,
     layer_shell: &LayerShell,
@@ -287,8 +475,6 @@ fn create_window(
     let content_height = spec.cfg.height;
 
     layer.set_size(spec.cfg.width, content_height);
-
-    // La zona exclusiva respeta exclusiveHeight / exclusiveWidth si están definidos.
     layer.set_exclusive_zone(exclusive_zone(&spec.cfg));
 
     layer.set_keyboard_interactivity(if spec.cfg.interactive {
@@ -308,7 +494,6 @@ fn create_window(
     }
 }
 
-/// Anclaje de un menú: una esquina o un borde de la pantalla.
 fn popup_anchor(s: &str) -> Anchor {
     match s {
         "top" => Anchor::TOP,
@@ -323,7 +508,6 @@ fn popup_anchor(s: &str) -> Anchor {
     }
 }
 
-/// Calcula la zona exclusiva de una ventana según su anclaje.
 fn exclusive_zone(cfg: &WindowCfg) -> i32 {
     if cfg.layer == "background" {
         return -1;
@@ -352,11 +536,11 @@ fn exclusive_zone(cfg: &WindowCfg) -> i32 {
     }
 }
 
-/// Márgenes (top, right, bottom, left) del menú.
 fn popup_margins(
     cfg: &PopupCfg,
     anchor: Anchor,
     attach: Option<Rect4>,
+    popup_w: u32,
     window_w: u32,
     window_h: u32,
 ) -> (i32, i32, i32, i32) {
@@ -375,11 +559,21 @@ fn popup_margins(
             }
 
             if anchor.contains(Anchor::LEFT) {
-                left = bx.round() as i32 + ox;
+                let mut l = bx.round() as i32 + ox;
+                if window_w > 0 && popup_w > 0 {
+                    let max_left = (window_w as i32 - popup_w as i32 - 8).max(0);
+                    l = l.min(max_left);
+                }
+                left = l.max(0);
             }
 
             if anchor.contains(Anchor::RIGHT) {
-                right = (window_w as f32 - (bx + bw)).round() as i32 + ox;
+                let mut r = (window_w as f32 - (bx + bw)).round() as i32 + ox;
+                if window_w > 0 && popup_w > 0 {
+                    let max_right = (window_w as i32 - popup_w as i32 - 8).max(0);
+                    r = r.min(max_right);
+                }
+                right = r.max(0);
             }
         }
     }
@@ -387,7 +581,6 @@ fn popup_margins(
     (top, right, bottom, left)
 }
 
-/// Tamaño natural (en píxeles) de un árbol.
 fn natural_size(node: Option<&ui::Node>) -> (u32, u32) {
     match node {
         Some(node) => {
@@ -398,7 +591,12 @@ fn natural_size(node: Option<&ui::Node>) -> (u32, u32) {
     }
 }
 
-/// Ejecuta un comando de shell sin bloquear la interfaz.
+fn popup_size(cfg: &PopupCfg, node: Option<&ui::Node>) -> (u32, u32) {
+    let (nat_w, nat_h) = natural_size(node);
+    let w = cfg.width.unwrap_or(nat_w).max(1);
+    (w, nat_h)
+}
+
 fn spawn_command(cmd: &str) {
     match Command::new("setsid")
         .arg("--")
@@ -421,7 +619,6 @@ fn spawn_command(cmd: &str) {
     }
 }
 
-/// Ejecuta la acción de un botón según el botón físico utilizado.
 fn run_hit(hit: &Hit, button: u32) {
     if button == BTN_RIGHT {
         if let Some(callback) = &hit.on_right_click {
@@ -448,13 +645,33 @@ fn run_hit(hit: &Hit, button: u32) {
     }
 }
 
-/// Despierta el event loop de Wayland.
+fn run_slider_change(hit: &SliderHit, value: f32) {
+    if let Some(callback) = &hit.on_change {
+        if let Err(error) = callback.call::<()>(value) {
+            eprintln!(
+                "[revelation] Error en on_change del slider `{}`:\n{error}",
+                hit.id
+            );
+        }
+    }
+}
+
+fn run_switch_change(hit: &SwitchHit, checked: bool) {
+    if let Some(callback) = &hit.on_change {
+        if let Err(error) = callback.call::<()>(checked) {
+            eprintln!(
+                "[revelation] Error en on_change del switch `{}`:\n{error}",
+                hit.id
+            );
+        }
+    }
+}
+
 fn wake_wayland(conn: &Connection, qh: &QueueHandle<App>) {
     let _callback = conn.display().sync(qh, ());
     let _ = conn.flush();
 }
 
-/// Dibuja un árbol en una superficie y devuelve todas sus zonas interactivas.
 #[allow(clippy::too_many_arguments)]
 fn paint(
     pool: &mut SlotPool,
@@ -483,6 +700,8 @@ fn paint(
         pressed,
         hits: Vec::new(),
         text_fields: Vec::new(),
+        sliders: Vec::new(),
+        switches: Vec::new(),
         scroll_areas: Vec::new(),
         focused_text: focused_text.map(str::to_string),
         dragging_hit,
@@ -509,6 +728,8 @@ fn paint(
             return PaintResult {
                 hits: ctx.hits,
                 text_fields: ctx.text_fields,
+                sliders: ctx.sliders,
+                switches: ctx.switches,
                 scroll_areas: ctx.scroll_areas,
             };
         }
@@ -532,6 +753,8 @@ fn paint(
         return PaintResult {
             hits: ctx.hits,
             text_fields: ctx.text_fields,
+            sliders: ctx.sliders,
+            switches: ctx.switches,
             scroll_areas: ctx.scroll_areas,
         };
     }
@@ -541,26 +764,36 @@ fn paint(
     PaintResult {
         hits: ctx.hits,
         text_fields: ctx.text_fields,
+        sliders: ctx.sliders,
+        switches: ctx.switches,
         scroll_areas: ctx.scroll_areas,
     }
 }
 
-/// Procesa los eventos del puntero, detecta clics y arrastre de botones.
 fn handle_pointer(win: &mut Win, event: &PointerEvent) -> PointerOutcome {
     let mut dirty = false;
     let mut click = None;
     let mut reorder = None;
+    let mut slider_change = None;
+    let mut switch_change = None;
+    let mut scroll_delta = None;
 
     win.clicked_button = None;
 
-    match event.kind {
+    match &event.kind {
         PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
             let position = event.position;
             let prev_x = win.pointer_position.map(|p| p.0);
             win.pointer_position = Some(position);
 
             if win.pressed_button == Some(BTN_LEFT) {
-                if let Some(pressed_idx) = win.pressed {
+                if let Some(slider_idx) = win.active_slider {
+                    if let Some(slider) = win.sliders.get(slider_idx).cloned() {
+                        let val = slider.value_at(position.0);
+                        slider_change = Some((slider, val));
+                        dirty = true;
+                    }
+                } else if let Some(pressed_idx) = win.pressed {
                     let is_draggable = win
                         .hits
                         .get(pressed_idx)
@@ -590,7 +823,7 @@ fn handle_pointer(win: &mut Win, event: &PointerEvent) -> PointerOutcome {
                 }
             }
 
-            if win.dragging.is_none() {
+            if win.dragging.is_none() && win.active_slider.is_none() {
                 let new_hover = win.hit_at(position);
                 if new_hover != win.hover {
                     win.hover = new_hover;
@@ -604,6 +837,7 @@ fn handle_pointer(win: &mut Win, event: &PointerEvent) -> PointerOutcome {
                 || win.hover.is_some()
                 || win.pressed.is_some()
                 || win.pressed_button.is_some()
+                || win.active_slider.is_some()
                 || win.dragging.is_some()
             {
                 win.reset_pointer();
@@ -611,8 +845,47 @@ fn handle_pointer(win: &mut Win, event: &PointerEvent) -> PointerOutcome {
             }
         }
 
-        PointerEventKind::Press { button, .. } if button == BTN_LEFT || button == BTN_RIGHT => {
-            if let Some(hover) = win.hover {
+        PointerEventKind::Press { button, .. } if *button == BTN_LEFT || *button == BTN_RIGHT => {
+            let button = *button;
+            let pos = win.pointer_position.unwrap_or(event.position);
+            win.pointer_position = Some(pos);
+
+            if button == BTN_LEFT {
+                if let Some(switch_idx) = win.switch_at(pos) {
+                    if let Some(sw) = win.switches.get(switch_idx).cloned() {
+                        switch_change = Some((sw.clone(), !sw.value));
+                    }
+                    dirty = true;
+                    return PointerOutcome {
+                        dirty,
+                        click,
+                        reorder,
+                        slider_change,
+                        switch_change,
+                        scroll_delta,
+                    };
+                }
+
+                if let Some(slider_idx) = win.slider_at(pos) {
+                    win.active_slider = Some(slider_idx);
+                    win.pressed_button = Some(button);
+                    if let Some(slider) = win.sliders.get(slider_idx).cloned() {
+                        let val = slider.value_at(pos.0);
+                        slider_change = Some((slider, val));
+                    }
+                    dirty = true;
+                    return PointerOutcome {
+                        dirty,
+                        click,
+                        reorder,
+                        slider_change,
+                        switch_change,
+                        scroll_delta,
+                    };
+                }
+            }
+
+            if let Some(hover) = win.hit_at(pos) {
                 win.pressed = Some(hover);
                 win.pressed_button = Some(button);
                 if button == BTN_LEFT {
@@ -625,8 +898,24 @@ fn handle_pointer(win: &mut Win, event: &PointerEvent) -> PointerOutcome {
             }
         }
 
-        PointerEventKind::Release { button, .. } if button == BTN_LEFT || button == BTN_RIGHT => {
+        PointerEventKind::Release { button, .. }
+            if *button == BTN_LEFT || *button == BTN_RIGHT =>
+        {
+            let button = *button;
             if win.pressed_button == Some(button) {
+                if button == BTN_LEFT && win.active_slider.is_some() {
+                    win.active_slider = None;
+                    win.pressed_button = None;
+                    return PointerOutcome {
+                        dirty: true,
+                        click: None,
+                        reorder: None,
+                        slider_change: None,
+                        switch_change: None,
+                        scroll_delta: None,
+                    };
+                }
+
                 let dragged = if button == BTN_LEFT {
                     win.dragging.take()
                 } else {
@@ -644,12 +933,10 @@ fn handle_pointer(win: &mut Win, event: &PointerEvent) -> PointerOutcome {
                             win.hits.get(drag_hit_idx).and_then(|h| h.drag_index),
                             target_slot,
                         ) {
-                            // `drag_index` en Lua es 1-based; `to_slot` es 0-based.
                             let mut to_app = to_slot + 1;
                             if let Some(px) = win.pointer_position.map(|p| p.0 as f32) {
                                 if let Some(&(x0, x1)) = win.drag_slots.get(to_slot) {
                                     let mid = (x0 + x1) * 0.5;
-                                    // Si sueltas a la derecha del centro de la ranura, coloca después de ese slot
                                     if px >= mid && to_app < win.drag_slots.len() {
                                         to_app += 1;
                                     }
@@ -669,6 +956,25 @@ fn handle_pointer(win: &mut Win, event: &PointerEvent) -> PointerOutcome {
             }
         }
 
+        PointerEventKind::Axis { vertical, .. } => {
+            let pos = win.pointer_position.unwrap_or(event.position);
+            win.pointer_position = Some(pos);
+
+            if let Some(area) = win.scroll_area_at(pos) {
+                let delta_y = if vertical.absolute.abs() > 0.0 {
+                    vertical.absolute as f32
+                } else if vertical.discrete != 0 {
+                    (vertical.discrete as f32) * SCROLL_STEP_PX
+                } else {
+                    0.0
+                };
+
+                if delta_y.abs() > f32::EPSILON {
+                    scroll_delta = Some((area.id.clone(), delta_y));
+                }
+            }
+        }
+
         _ => {}
     }
 
@@ -676,6 +982,9 @@ fn handle_pointer(win: &mut Win, event: &PointerEvent) -> PointerOutcome {
         dirty,
         click,
         reorder,
+        slider_change,
+        switch_change,
+        scroll_delta,
     }
 }
 
@@ -686,54 +995,63 @@ pub fn run() {
     let qh = event_queue.handle();
 
     let compositor = CompositorState::bind(&globals, &qh).unwrap();
-
     let layer_shell = LayerShell::bind(&globals, &qh).expect("No se encontró wlr-layer-shell");
-
     let shm = Shm::bind(&globals, &qh).unwrap();
 
     let battery = BatteryService::start();
     let network = NetworkService::start();
+    let bluetooth = BluetoothService::start();
+    let datetime = TimeService::start();
+    let notifications = NotificationsService::start();
 
-    let runtime = Runtime::load(&battery, &network);
+    let runtime = Runtime::load(&battery, &network, &bluetooth, &datetime, &notifications);
 
     let windows: Vec<WindowEntry> = runtime
         .windows()
         .iter()
+        .filter(|spec| spec.name != "notificationsPopup" && spec.name != "launcher")
         .map(|spec| create_window(&compositor, &layer_shell, &qh, spec))
         .collect();
 
-    for entry in &windows {
-        runtime.set_window_open(&entry.name, true);
+    for spec in runtime.windows() {
+        let is_open = windows.iter().any(|entry| entry.name == spec.name);
+        runtime.set_window_open(&spec.name, is_open);
     }
 
     let pool = SlotPool::new(1920 * 1080 * 4, &shm).unwrap();
 
     let reload = Arc::new(AtomicBool::new(false));
     let hyprland_dirty = Arc::new(AtomicBool::new(false));
+    let network_dirty = Arc::new(AtomicBool::new(false));
+    let bluetooth_dirty = Arc::new(AtomicBool::new(false));
+    let notifications_dirty = Arc::new(AtomicBool::new(false));
+    let repeat_pending = Arc::new(AtomicBool::new(false));
+    let key_repeat = Arc::new(KeyRepeatState::new(repeat_pending.clone()));
 
     let mut app = App {
         registry_state: RegistryState::new(&globals),
         seat_state: SeatState::new(&globals, &qh),
         output_state: OutputState::new(&globals, &qh),
-
         shm,
         pool,
-
         compositor,
         layer_shell,
         qh: qh.clone(),
-
         windows,
         popup: None,
         catcher: None,
-
         runtime,
         battery,
         network,
-
+        bluetooth,
+        datetime,
+        notifications,
         reload: reload.clone(),
         hyprland_dirty: hyprland_dirty.clone(),
-
+        network_dirty: network_dirty.clone(),
+        bluetooth_dirty: bluetooth_dirty.clone(),
+        notifications_dirty: notifications_dirty.clone(),
+        key_repeat: key_repeat.clone(),
         pointer: None,
         keyboard: None,
         keyboard_focus: None,
@@ -761,6 +1079,36 @@ pub fn run() {
         }
     });
 
+    let conn_network = conn.clone();
+    let qh_network = qh.clone();
+    let network_dirty_listener = network_dirty.clone();
+
+    app.network.set_on_change(move || {
+        if !network_dirty_listener.swap(true, Ordering::SeqCst) {
+            wake_wayland(&conn_network, &qh_network);
+        }
+    });
+
+    let conn_bluetooth = conn.clone();
+    let qh_bluetooth = qh.clone();
+    let bluetooth_dirty_listener = bluetooth_dirty.clone();
+
+    app.bluetooth.set_on_change(move || {
+        if !bluetooth_dirty_listener.swap(true, Ordering::SeqCst) {
+            wake_wayland(&conn_bluetooth, &qh_bluetooth);
+        }
+    });
+
+    let conn_notifications = conn.clone();
+    let qh_notifications = qh.clone();
+    let notifications_dirty_listener = notifications_dirty.clone();
+
+    app.notifications.set_on_change(move || {
+        if !notifications_dirty_listener.swap(true, Ordering::SeqCst) {
+            wake_wayland(&conn_notifications, &qh_notifications);
+        }
+    });
+
     loop {
         if let Err(error) = event_queue.blocking_dispatch(&mut app) {
             eprintln!("[revelation:wayland] Error en event loop: {error}");
@@ -769,7 +1117,6 @@ pub fn run() {
     }
 }
 
-/// Qué hace una tecla cuando hay un menú abierto.
 enum KeyAction {
     Close,
     Next,
@@ -798,7 +1145,6 @@ fn key_action(key: Keysym) -> KeyAction {
     }
 }
 
-/// Convierte una tecla Wayland en un nombre legible para Lua.
 fn key_to_string(key: Keysym, utf8: Option<&str>) -> String {
     let name = match key {
         Keysym::Escape => Some("Escape"),
@@ -850,7 +1196,6 @@ fn key_to_string(key: Keysym, utf8: Option<&str>) -> String {
     format!("{key:?}")
 }
 
-/// Qué superficie recibió un evento del mouse.
 enum Target {
     Window(usize),
     Popup,
@@ -859,10 +1204,6 @@ enum Target {
 }
 
 impl App {
-    // ---------------------------------------------------------
-    // Ventanas
-    // ---------------------------------------------------------
-
     fn draw_window(&mut self, index: usize) {
         let (
             name,
@@ -947,6 +1288,8 @@ impl App {
         if let Some(entry) = self.windows.get_mut(index) {
             entry.win.hits = result.hits;
             entry.win.text_fields = result.text_fields;
+            entry.win.sliders = result.sliders;
+            entry.win.switches = result.switches;
             entry.win.scroll_areas = result.scroll_areas;
         }
     }
@@ -965,8 +1308,9 @@ impl App {
     }
 
     fn open_window(&mut self, name: &str) {
-        if self.windows.iter().any(|entry| entry.name == name) {
+        if let Some(index) = self.windows.iter().position(|entry| entry.name == name) {
             self.runtime.set_window_open(name, true);
+            self.draw_window(index);
             return;
         }
 
@@ -976,9 +1320,10 @@ impl App {
         };
 
         let entry = create_window(&self.compositor, &self.layer_shell, &self.qh, spec);
-
+        let index = self.windows.len();
         self.windows.push(entry);
         self.runtime.set_window_open(name, true);
+        self.draw_window(index);
     }
 
     fn close_window(&mut self, name: &str) {
@@ -987,8 +1332,8 @@ impl App {
             return;
         };
 
-        let surface = self.windows[index].win.layer.wl_surface();
-
+        let entry = self.windows.remove(index);
+        let surface = entry.win.layer.wl_surface();
         if self
             .keyboard_focus
             .as_ref()
@@ -997,20 +1342,18 @@ impl App {
             self.keyboard_focus = None;
         }
 
-        self.windows.remove(index);
+        self.key_repeat.stop();
         self.runtime.set_window_open(name, false);
     }
 
     fn process_window_requests(&mut self) {
         let requests = self.runtime.take_window_requests();
-
         for request in requests {
             match request {
                 WindowRequest::Open(name) => self.open_window(&name),
                 WindowRequest::Close(name) => self.close_window(&name),
                 WindowRequest::Toggle(name) => {
                     let is_open = self.windows.iter().any(|entry| entry.name == name);
-
                     if is_open {
                         self.close_window(&name);
                     } else {
@@ -1082,9 +1425,19 @@ impl App {
     }
 
     fn process_pending_updates(&mut self) {
+        if let Some(repeat_event) = self.key_repeat.take_pending_event() {
+            self.process_key_event(repeat_event, false);
+        }
+
+        self.process_window_requests();
+
         let hyprland_changed = self.hyprland_dirty.swap(false, Ordering::SeqCst);
+        let network_changed = self.network_dirty.swap(false, Ordering::SeqCst);
+        let bluetooth_changed = self.bluetooth_dirty.swap(false, Ordering::SeqCst);
+        let notifications_changed = self.notifications_dirty.swap(false, Ordering::SeqCst);
 
         if self.reload.swap(false, Ordering::SeqCst) {
+            self.key_repeat.stop();
             self.close_popup();
 
             let open_windows: Vec<String> = self
@@ -1094,9 +1447,17 @@ impl App {
                 .collect();
 
             let text_fields = self.runtime.shared_text_field_state();
+            let scroll_offsets = self.runtime.shared_scroll_state();
 
-            self.runtime =
-                Runtime::load_with_text_fields(&self.battery, &self.network, text_fields);
+            self.runtime = Runtime::load_with_state(
+                &self.battery,
+                &self.network,
+                &self.bluetooth,
+                &self.datetime,
+                &self.notifications,
+                text_fields,
+                scroll_offsets,
+            );
 
             self.sync_windows(&open_windows);
             self.draw_windows();
@@ -1111,6 +1472,43 @@ impl App {
 
             for index in 0..self.windows.len() {
                 if self.windows[index].cfg.live || self.windows[index].name == "dock" {
+                    self.draw_window(index);
+                }
+            }
+
+            self.refresh_popup();
+        }
+
+        if network_changed {
+            for index in 0..self.windows.len() {
+                if self.windows[index].cfg.live {
+                    self.draw_window(index);
+                }
+            }
+
+            self.refresh_popup();
+        }
+
+        if bluetooth_changed {
+            for index in 0..self.windows.len() {
+                if self.windows[index].cfg.live {
+                    self.draw_window(index);
+                }
+            }
+
+            self.refresh_popup();
+        }
+
+        if notifications_changed {
+            let has_toasts = !self.notifications.snapshot().toasts.is_empty();
+            if has_toasts {
+                self.open_window("notificationsPopup");
+            } else {
+                self.close_window("notificationsPopup");
+            }
+
+            for index in 0..self.windows.len() {
+                if self.windows[index].cfg.live || self.windows[index].name == "notificationsPopup" {
                     self.draw_window(index);
                 }
             }
@@ -1135,13 +1533,8 @@ impl App {
         self.invalidate_dock();
 
         self.process_menu_requests(Some((hit.x, hit.y, hit.w, hit.h)), size);
-
         self.process_window_requests();
     }
-
-    // ---------------------------------------------------------
-    // Entrada de texto
-    // ---------------------------------------------------------
 
     fn focused_text_field(&self) -> Option<(bool, usize, String)> {
         if let Some(popup) = self.popup.as_ref() {
@@ -1176,7 +1569,6 @@ impl App {
                 entry.win.focused_text = None;
                 self.draw_window(index);
             }
-
             return true;
         }
 
@@ -1190,7 +1582,6 @@ impl App {
                 entry.win.focused_text = None;
                 self.draw_window(index);
             }
-
             return true;
         }
 
@@ -1223,10 +1614,6 @@ impl App {
         true
     }
 
-    // ---------------------------------------------------------
-    // Menús desplegables
-    // ---------------------------------------------------------
-
     fn process_menu_requests(&mut self, attach: Option<Rect4>, origin_size: (u32, u32)) {
         for request in self.runtime.take_menu_requests() {
             match request {
@@ -1236,7 +1623,6 @@ impl App {
                 MenuRequest::Close => self.close_popup(),
                 MenuRequest::Toggle(name) => {
                     let is_open = self.popup.as_ref().is_some_and(|popup| popup.name == name);
-
                     if is_open {
                         self.close_popup();
                     } else {
@@ -1260,10 +1646,9 @@ impl App {
         };
 
         let node = self.runtime.render_popup(name);
-        let (natural_width, natural_height) = natural_size(node.as_ref());
+        let (target_width, target_height) = popup_size(&cfg, node.as_ref());
 
         let catcher_surface = self.compositor.create_surface(&self.qh);
-
         let catcher = self.layer_shell.create_layer_surface(
             &self.qh,
             catcher_surface,
@@ -1279,7 +1664,6 @@ impl App {
         catcher.commit();
 
         let surface = self.compositor.create_surface(&self.qh);
-
         let layer = self.layer_shell.create_layer_surface(
             &self.qh,
             surface,
@@ -1289,9 +1673,14 @@ impl App {
         );
 
         let anchor = popup_anchor(&cfg.anchor);
-
-        let (top, right, bottom, left) =
-            popup_margins(&cfg, anchor, attach, origin_size.0, origin_size.1);
+        let (top, right, bottom, left) = popup_margins(
+            &cfg,
+            anchor,
+            attach,
+            target_width,
+            origin_size.0,
+            origin_size.1,
+        );
 
         layer.set_anchor(anchor);
         layer.set_margin(top, right, bottom, left);
@@ -1303,7 +1692,7 @@ impl App {
             KeyboardInteractivity::None
         });
 
-        layer.set_size(natural_width, natural_height);
+        layer.set_size(target_width, target_height);
         layer.commit();
 
         self.catcher = Some(catcher);
@@ -1312,8 +1701,8 @@ impl App {
             name: name.to_string(),
             cfg,
             node,
-            requested: (natural_width, natural_height),
-            win: Win::new(layer, 0, 0, natural_height),
+            requested: (target_width, target_height),
+            win: Win::new(layer, 0, 0, target_height),
         });
 
         self.runtime.set_open_menu(Some(name.to_string()));
@@ -1322,7 +1711,6 @@ impl App {
     fn close_popup(&mut self) {
         if let Some(popup) = self.popup.as_ref() {
             let popup_surface = popup.win.layer.wl_surface();
-
             if self
                 .keyboard_focus
                 .as_ref()
@@ -1334,7 +1722,6 @@ impl App {
 
         self.popup = None;
         self.catcher = None;
-
         self.runtime.set_open_menu(None);
     }
 
@@ -1365,6 +1752,8 @@ impl App {
 
         popup.win.hits = result.hits;
         popup.win.text_fields = result.text_fields;
+        popup.win.sliders = result.sliders;
+        popup.win.switches = result.switches;
         popup.win.scroll_areas = result.scroll_areas;
     }
 
@@ -1374,7 +1763,12 @@ impl App {
         };
 
         let node = self.runtime.render_popup(&name);
-        let natural = natural_size(node.as_ref());
+        let target = {
+            let Some(popup) = self.popup.as_ref() else {
+                return;
+            };
+            popup_size(&popup.cfg, node.as_ref())
+        };
 
         let resize = {
             let Some(popup) = self.popup.as_mut() else {
@@ -1383,9 +1777,9 @@ impl App {
 
             popup.node = node;
 
-            if natural != popup.requested {
-                popup.requested = natural;
-                popup.win.layer.set_size(natural.0, natural.1);
+            if target != popup.requested {
+                popup.requested = target;
+                popup.win.layer.set_size(target.0, target.1);
                 popup.win.layer.commit();
                 true
             } else {
@@ -1411,7 +1805,6 @@ impl App {
         };
 
         let button = popup.win.clicked_button.unwrap_or(BTN_LEFT);
-
         run_hit(&hit, button);
 
         self.process_menu_requests(None, (0, 0));
@@ -1425,10 +1818,6 @@ impl App {
             self.refresh_popup();
         }
     }
-
-    // ---------------------------------------------------------
-    // Teclado
-    // ---------------------------------------------------------
 
     fn dispatch_window_key(&mut self, key: &str) -> bool {
         let Some(surface) = self.keyboard_focus.as_ref() else {
@@ -1448,7 +1837,6 @@ impl App {
 
         if handled {
             self.process_window_requests();
-
             self.invalidate_dock();
 
             if let Some(index) = self.windows.iter().position(|entry| entry.name == name) {
@@ -1457,6 +1845,40 @@ impl App {
         }
 
         handled
+    }
+
+    fn process_key_event(&mut self, event: KeyEvent, is_initial_press: bool) {
+        let is_backspace_or_delete =
+            event.keysym == Keysym::BackSpace || event.keysym == Keysym::Delete;
+
+        if self.focused_text_field().is_some() {
+            let is_text_input = event
+                .utf8
+                .as_deref()
+                .is_some_and(|text| !text.is_empty() && !text.chars().any(char::is_control));
+
+            if (is_backspace_or_delete || is_text_input) && self.edit_focused_text(&event) {
+                return;
+            }
+        }
+
+        let key_name = key_to_string(event.keysym, event.utf8.as_deref());
+        let callback_registered = self.dispatch_window_key(&key_name);
+
+        if callback_registered {
+            if is_initial_press {
+                self.key_repeat.stop();
+            }
+            return;
+        }
+
+        if self.edit_focused_text(&event) {
+            return;
+        }
+
+        if is_initial_press {
+            self.on_key(event.keysym);
+        }
     }
 
     fn on_key(&mut self, key: Keysym) {
@@ -1507,10 +1929,6 @@ impl App {
             }
         }
     }
-
-    // ---------------------------------------------------------
-    // Mouse
-    // ---------------------------------------------------------
 
     fn target_of(&self, surface: &wl_surface::WlSurface) -> Target {
         if let Some(index) = self
@@ -1618,6 +2036,7 @@ impl LayerShellHandler for App {
             }
 
             self.draw_window(index);
+            self.process_window_requests();
         } else if self
             .popup
             .as_ref()
@@ -1714,18 +2133,45 @@ impl PointerHandler for App {
                         Some(entry) if entry.cfg.interactive => {
                             handle_pointer(&mut entry.win, event)
                         }
-                        _ => PointerOutcome {
-                            dirty: false,
-                            click: None,
-                            reorder: None,
-                        },
+                        _ => PointerOutcome::none(),
                     };
 
                     if (outcome.dirty || focus_changed) && !dirty_windows.contains(&index) {
                         dirty_windows.push(index);
                     }
 
-                    if let Some((from_idx, to_idx)) = outcome.reorder {
+                    if let Some((scroll_id, delta_y)) = outcome.scroll_delta {
+                        if self.runtime.scroll_by(&scroll_id, delta_y) {
+                            if self
+                                .windows
+                                .get(index)
+                                .is_some_and(|entry| entry.name == "dock")
+                            {
+                                self.invalidate_dock();
+                            }
+                            if !dirty_windows.contains(&index) {
+                                dirty_windows.push(index);
+                            }
+                        }
+                    } else if let Some((switch_hit, checked)) = outcome.switch_change {
+                        run_switch_change(&switch_hit, checked);
+                        self.invalidate_dock();
+                        self.process_menu_requests(None, (0, 0));
+                        self.process_window_requests();
+                        if !dirty_windows.contains(&index) && self.windows.get(index).is_some() {
+                            dirty_windows.push(index);
+                        }
+                        popup_dirty = true;
+                    } else if let Some((slider_hit, val)) = outcome.slider_change {
+                        run_slider_change(&slider_hit, val);
+                        self.invalidate_dock();
+                        self.process_menu_requests(None, (0, 0));
+                        self.process_window_requests();
+                        if !dirty_windows.contains(&index) && self.windows.get(index).is_some() {
+                            dirty_windows.push(index);
+                        }
+                        popup_dirty = true;
+                    } else if let Some((from_idx, to_idx)) = outcome.reorder {
                         if self.runtime.reorder_dock(from_idx, to_idx) {
                             self.invalidate_dock();
                             if !dirty_windows.contains(&index) {
@@ -1754,16 +2200,29 @@ impl PointerHandler for App {
 
                     let outcome = match self.popup.as_mut() {
                         Some(popup) => handle_pointer(&mut popup.win, event),
-                        None => PointerOutcome {
-                            dirty: false,
-                            click: None,
-                            reorder: None,
-                        },
+                        None => PointerOutcome::none(),
                     };
 
                     popup_dirty |= outcome.dirty;
 
-                    if let Some(id) = outcome.click {
+                    if let Some((scroll_id, delta_y)) = outcome.scroll_delta {
+                        if self.runtime.scroll_by(&scroll_id, delta_y) {
+                            self.refresh_popup();
+                            popup_dirty = true;
+                        }
+                    } else if let Some((switch_hit, checked)) = outcome.switch_change {
+                        run_switch_change(&switch_hit, checked);
+                        self.process_menu_requests(None, (0, 0));
+                        self.process_window_requests();
+                        self.refresh_popup();
+                        popup_dirty = true;
+                    } else if let Some((slider_hit, val)) = outcome.slider_change {
+                        run_slider_change(&slider_hit, val);
+                        self.process_menu_requests(None, (0, 0));
+                        self.process_window_requests();
+                        self.refresh_popup();
+                        popup_dirty = true;
+                    } else if let Some(id) = outcome.click {
                         self.activate_popup(id);
                         popup_dirty = true;
                     }
@@ -1818,6 +2277,8 @@ impl KeyboardHandler for App {
         surface: &wl_surface::WlSurface,
         _: u32,
     ) {
+        self.key_repeat.stop();
+
         if self
             .keyboard_focus
             .as_ref()
@@ -1829,30 +2290,14 @@ impl KeyboardHandler for App {
 
     fn press_key(
         &mut self,
-        _: &Connection,
-        _: &QueueHandle<Self>,
+        conn: &Connection,
+        qh: &QueueHandle<Self>,
         _: &wl_keyboard::WlKeyboard,
         _: u32,
         event: KeyEvent,
     ) {
-        let key_name = key_to_string(event.keysym, event.utf8.as_deref());
-
-        let callback_registered = self.dispatch_window_key(&key_name);
-
-        let is_text_input = event
-            .utf8
-            .as_deref()
-            .is_some_and(|text| !text.is_empty() && !text.chars().any(char::is_control));
-
-        if callback_registered && !is_text_input {
-            return;
-        }
-
-        if self.edit_focused_text(&event) {
-            return;
-        }
-
-        self.on_key(event.keysym);
+        self.key_repeat.start(&event, conn, qh);
+        self.process_key_event(event, true);
     }
 
     fn release_key(
@@ -1861,8 +2306,9 @@ impl KeyboardHandler for App {
         _: &QueueHandle<Self>,
         _: &wl_keyboard::WlKeyboard,
         _: u32,
-        _: KeyEvent,
+        event: KeyEvent,
     ) {
+        self.key_repeat.stop_code(event.raw_code);
     }
 
     fn update_modifiers(
@@ -1978,6 +2424,7 @@ impl SeatHandler for App {
         }
 
         if capability == Capability::Keyboard {
+            self.key_repeat.stop();
             if let Some(keyboard) = self.keyboard.take() {
                 keyboard.release();
             }

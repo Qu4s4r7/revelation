@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::Duration;
 
@@ -27,13 +27,11 @@ const SETTINGS_INTERFACE: &str = "org.freedesktop.NetworkManager.Settings";
 
 const SETTINGS_CONNECTION_INTERFACE: &str = "org.freedesktop.NetworkManager.Settings.Connection";
 
-const PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
-
 // --------------------------------------------------
 // DATA MODELS
 // --------------------------------------------------
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WifiNetwork {
     pub ssid: String,
     pub signal: u8,
@@ -42,7 +40,7 @@ pub struct WifiNetwork {
     pub saved: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SavedNetwork {
     pub uuid: String,
     pub ssid: String,
@@ -50,7 +48,7 @@ pub struct SavedNetwork {
     pub autoconnect: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct NetworkSnapshot {
     pub available: bool,
 
@@ -115,23 +113,48 @@ struct ConnectionProfile {
 // SERVICE
 // --------------------------------------------------
 
+pub type NetworkChangeCallback = Box<dyn Fn() + Send + Sync>;
+
 #[derive(Clone)]
 pub struct NetworkService {
     snapshot: Arc<RwLock<NetworkSnapshot>>,
+    on_change: Arc<Mutex<Option<NetworkChangeCallback>>>,
 }
 
 impl NetworkService {
-    /// Crea el servicio e inicia la actualización periódica.
+    /// Crea el servicio e inicia la actualización automática en segundo plano.
     pub fn start() -> Self {
         let snapshot = Arc::new(RwLock::new(NetworkSnapshot::default()));
+        let on_change: Arc<Mutex<Option<NetworkChangeCallback>>> = Arc::new(Mutex::new(None));
 
         let worker_snapshot = snapshot.clone();
+        let worker_on_change = on_change.clone();
 
         thread::spawn(move || {
-            listen(worker_snapshot);
+            listen(worker_snapshot, worker_on_change);
         });
 
-        Self { snapshot }
+        Self {
+            snapshot,
+            on_change,
+        }
+    }
+
+    pub fn set_on_change<F>(&self, callback: F)
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        if let Ok(mut guard) = self.on_change.lock() {
+            *guard = Some(Box::new(callback));
+        }
+    }
+
+    fn notify_change(&self) {
+        if let Ok(guard) = self.on_change.lock() {
+            if let Some(cb) = guard.as_ref() {
+                cb();
+            }
+        }
     }
 
     /// Devuelve una copia del estado actual.
@@ -149,6 +172,7 @@ impl NetworkService {
         let data = read_snapshot(&connection).map_err(|e| format!("NetworkManager: {e}"))?;
 
         *self.snapshot.write().unwrap_or_else(|e| e.into_inner()) = data;
+        self.notify_change();
 
         Ok(())
     }
@@ -168,6 +192,11 @@ impl NetworkService {
             .set_property("WirelessEnabled", enabled)
             .map_err(|e| format!("No se pudo cambiar el Wi-Fi: {e}"))?;
 
+        if enabled {
+            let _ = trigger_scan(&connection);
+            thread::sleep(Duration::from_millis(600));
+        }
+
         self.refresh()?;
 
         Ok(())
@@ -180,31 +209,23 @@ impl NetworkService {
         self.enable_wifi(!enabled)
     }
 
-    /// Solicita un nuevo escaneo de redes.
+    /// Solicita un nuevo escaneo de redes de forma segura (sin fallar si NM está en cooldown).
     pub fn scan(&self) -> Result<(), String> {
         let connection = Connection::system().map_err(|e| e.to_string())?;
 
-        let device_path = get_wifi_device(&connection)?;
-
-        let wifi = Proxy::new(&connection, NM_BUS, device_path.as_str(), WIFI_INTERFACE)
-            .map_err(|e| e.to_string())?;
-
         {
             let mut state = self.snapshot.write().unwrap_or_else(|e| e.into_inner());
-
             state.wifi_scanning = true;
         }
+        self.notify_change();
 
-        let options: HashMap<String, OwnedValue> = HashMap::new();
-
-        if let Err(error) = wifi.call_method("RequestScan", &(options,)) {
-            self.snapshot
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .wifi_scanning = false;
-
-            return Err(format!("No se pudo escanear: {error}"));
+        if let Err(error) = trigger_scan(&connection) {
+            // NetworkManager puede rechazar RequestScan si se pidió hace pocos segundos;
+            // igual leemos el snapshot actual para mostrar las redes ya cacheadas.
+            eprintln!("[revelation:network] RequestScan: {error}");
         }
+
+        self.refresh()?;
 
         Ok(())
     }
@@ -213,10 +234,6 @@ impl NetworkService {
     // CONNECTION
     // ----------------------------------------------
 
-    /// Se conecta a una red Wi-Fi.
-    ///
-    /// Si ya existe un perfil guardado, lo reutiliza.
-    /// Si no existe, crea uno nuevo.
     pub fn connect(&self, ssid: &str, password: Option<&str>) -> Result<(), String> {
         if ssid.is_empty() {
             return Err("El SSID no puede estar vacío".into());
@@ -228,13 +245,11 @@ impl NetworkService {
 
         let profiles = get_connection_profiles(&connection)?;
 
-        // Buscar un perfil existente.
         let saved = profiles.iter().find(|profile| profile.ssid == ssid);
 
         let connection_path = if let Some(profile) = saved {
             profile.path.clone()
         } else {
-            // Crear un perfil nuevo.
             let password = password.unwrap_or("");
 
             let access_point = find_access_point(&connection, &device_path, ssid)?;
@@ -251,7 +266,6 @@ impl NetworkService {
             create_wifi_profile(&connection, ssid, password, !security.is_empty())?
         };
 
-        // Obtener el punto de acceso correspondiente.
         let access_point = find_access_point(&connection, &device_path, ssid)?;
 
         let access_point_path = access_point
@@ -270,7 +284,6 @@ impl NetworkService {
         Ok(())
     }
 
-    /// Desconecta el dispositivo Wi-Fi.
     pub fn disconnect(&self) -> Result<(), String> {
         let connection = Connection::system().map_err(|e| e.to_string())?;
 
@@ -292,7 +305,6 @@ impl NetworkService {
     // SAVED NETWORKS
     // ----------------------------------------------
 
-    /// Elimina un perfil guardado utilizando su UUID.
     pub fn forget(&self, uuid: &str) -> Result<(), String> {
         if uuid.is_empty() {
             return Err("UUID inválido".into());
@@ -324,7 +336,6 @@ impl NetworkService {
         Ok(())
     }
 
-    /// Se conecta a una red guardada.
     pub fn connect_saved(&self, uuid: &str) -> Result<(), String> {
         if uuid.is_empty() {
             return Err("UUID inválido".into());
@@ -356,17 +367,52 @@ impl NetworkService {
 }
 
 // --------------------------------------------------
+// SCAN HELPER
+// --------------------------------------------------
+
+fn trigger_scan(connection: &Connection) -> Result<(), String> {
+    let device_path = get_wifi_device(connection)?;
+
+    let wifi = Proxy::new(connection, NM_BUS, device_path.as_str(), WIFI_INTERFACE)
+        .map_err(|e| e.to_string())?;
+
+    let options: HashMap<String, OwnedValue> = HashMap::new();
+
+    wifi.call_method("RequestScan", &(options,))
+        .map_err(|e| format!("No se pudo escanear: {e}"))?;
+
+    Ok(())
+}
+
+// --------------------------------------------------
 // LISTENER
 // --------------------------------------------------
 
-fn listen(snapshot: Arc<RwLock<NetworkSnapshot>>) {
+fn listen(
+    snapshot: Arc<RwLock<NetworkSnapshot>>,
+    on_change: Arc<Mutex<Option<NetworkChangeCallback>>>,
+) {
     let mut previous_rx = read_network_bytes("rx_bytes");
     let mut previous_tx = read_network_bytes("tx_bytes");
+    let mut tick: u32 = 0;
+
+    // Pedir un escaneo inicial al arrancar el servicio
+    if let Ok(connection) = Connection::system() {
+        let _ = trigger_scan(&connection);
+    }
 
     loop {
         let result = Connection::system()
             .map_err(|e| e.to_string())
-            .and_then(|connection| read_snapshot(&connection).map_err(|e| e.to_string()));
+            .and_then(|connection| {
+                // Cada 9 segundos (3 ticks de 3s), pedir escaneo si hay Wi-Fi activo
+                if tick % 3 == 0 {
+                    let _ = trigger_scan(&connection);
+                }
+                read_snapshot(&connection).map_err(|e| e.to_string())
+            });
+
+        tick = tick.wrapping_add(1);
 
         match result {
             Ok(mut data) => {
@@ -384,13 +430,24 @@ fn listen(snapshot: Arc<RwLock<NetworkSnapshot>>) {
                 previous_rx = current_rx;
                 previous_tx = current_tx;
 
-                *snapshot.write().unwrap_or_else(|e| e.into_inner()) = data;
+                let changed = {
+                    let mut guard = snapshot.write().unwrap_or_else(|e| e.into_inner());
+                    let is_diff = *guard != data;
+                    *guard = data;
+                    is_diff
+                };
+
+                if changed {
+                    if let Ok(guard) = on_change.lock() {
+                        if let Some(cb) = guard.as_ref() {
+                            cb();
+                        }
+                    }
+                }
             }
 
             Err(error) => {
                 eprintln!("[revelation:network] {error}");
-
-                *snapshot.write().unwrap_or_else(|e| e.into_inner()) = NetworkSnapshot::default();
             }
         }
 
@@ -435,10 +492,6 @@ fn read_snapshot(connection: &Connection) -> zbus::Result<NetworkSnapshot> {
 
         let state: u32 = device.get_property("State").unwrap_or(0);
 
-        // NetworkManager:
-        // 1 = Ethernet
-        // 2 = Wi-Fi
-
         if device_type == 2 {
             wifi_device = Some(path.clone());
         }
@@ -449,6 +502,7 @@ fn read_snapshot(connection: &Connection) -> zbus::Result<NetworkSnapshot> {
     }
 
     let mut wifi_networks = Vec::new();
+    let mut wifi_scanning = false;
 
     let mut network_name = String::new();
     let mut signal_strength = 0;
@@ -456,6 +510,11 @@ fn read_snapshot(connection: &Connection) -> zbus::Result<NetworkSnapshot> {
 
     if let Some(device_path) = &wifi_device {
         let wifi = Proxy::new(connection, NM_BUS, device_path.as_str(), WIFI_INTERFACE)?;
+
+        let last_scan: i64 = wifi.get_property("LastScan").unwrap_or(-1);
+        if last_scan < 0 {
+            wifi_scanning = true;
+        }
 
         let active_ap: OwnedObjectPath = wifi
             .get_property("ActiveAccessPoint")
@@ -471,7 +530,7 @@ fn read_snapshot(connection: &Connection) -> zbus::Result<NetworkSnapshot> {
 
             let ssid_bytes: Vec<u8> = ap.get_property("Ssid").unwrap_or_default();
 
-            let ssid = String::from_utf8_lossy(&ssid_bytes).to_string();
+            let ssid = String::from_utf8_lossy(&ssid_bytes).trim().to_string();
 
             if ssid.is_empty() {
                 continue;
@@ -504,6 +563,8 @@ fn read_snapshot(connection: &Connection) -> zbus::Result<NetworkSnapshot> {
                 if signal > existing.signal {
                     existing.signal = signal;
                 }
+                existing.active = existing.active || active;
+                existing.saved = existing.saved || saved;
 
                 continue;
             }
@@ -550,7 +611,7 @@ fn read_snapshot(connection: &Connection) -> zbus::Result<NetworkSnapshot> {
         available: true,
 
         wifi_enabled,
-        wifi_scanning: false,
+        wifi_scanning,
 
         ethernet_connected,
         vpn_active,
@@ -622,7 +683,7 @@ fn find_access_point(
 
         let bytes: Vec<u8> = ap.get_property("Ssid").unwrap_or_default();
 
-        let name = String::from_utf8_lossy(&bytes);
+        let name = String::from_utf8_lossy(&bytes).trim().to_string();
 
         if name != ssid {
             continue;
@@ -702,7 +763,7 @@ fn get_connection_profiles(connection: &Connection) -> Result<Vec<ConnectionProf
 
         let ssid_bytes = get_bytes(wireless, "ssid");
 
-        let ssid = String::from_utf8_lossy(&ssid_bytes).to_string();
+        let ssid = String::from_utf8_lossy(&ssid_bytes).trim().to_string();
 
         let security_settings = settings.get("802-11-wireless-security");
 

@@ -8,12 +8,15 @@ use mlua::{Function, Lua, Table, Value};
 
 use crate::ui::{
     self, AbsoluteNode, Align, Button, Container, Dim, Grid, ImageFit, ImageNode, Justify, Kind,
-    Node, Offset, ScrollView, SvgNode, TextAlign, TextField, TooltipNode,
+    Node, Offset, ScrollView, Slider, SvgNode, Switch, TextAlign, TextField, TooltipNode,
 };
 
 use crate::services::applications::{Application, ApplicationsService};
 use crate::services::battery::{BatteryService, BatterySnapshot};
+use crate::services::bluetooth::{BluetoothDevice, BluetoothService, BluetoothSnapshot};
+use crate::services::datetime::{TimeService, TimeSnapshot};
 use crate::services::network::{NetworkService, NetworkSnapshot};
+use crate::services::notifications::{Notification, NotificationsService, NotificationsSnapshot};
 use crate::wayland::hyprland::HyprlandSnapshot;
 use crate::{assets, config, font};
 
@@ -61,6 +64,7 @@ pub struct WindowSpec {
 pub struct PopupCfg {
     pub layer: String,
     pub anchor: String,
+    pub width: Option<u32>,
     pub margin: (i32, i32, i32, i32),
     pub attach_button: bool,
     pub offset: (i32, i32),
@@ -73,6 +77,7 @@ impl Default for PopupCfg {
         Self {
             layer: "overlay".into(),
             anchor: "top-left".into(),
+            width: None,
             margin: (0, 0, 0, 0),
             attach_button: false,
             offset: (0, 0),
@@ -128,10 +133,16 @@ pub struct Runtime {
     window: Rc<RefCell<WindowState>>,
     battery: BatteryService,
     network: NetworkService,
+    bluetooth: BluetoothService,
+    datetime: TimeService,
+    notifications: NotificationsService,
     applications: Rc<RefCell<ApplicationsService>>,
 
     // Estado compartido y persistente de los TextField.
     text_fields: Rc<RefCell<HashMap<String, String>>>,
+
+    // Estado compartido y persistente de desplazamiento de ScrollView.
+    scroll_offsets: Rc<RefCell<HashMap<String, f32>>>,
 }
 
 // ---------- Constructores Lua ----------
@@ -176,28 +187,77 @@ Tooltip = node("tooltip")
 Grid = node("grid")
 ScrollView = node("scroll_view")
 TextField = node("text_field")
+Slider = node("slider")
+Switch = node("switch")
 "#;
 
 fn first_line(s: &str) -> String {
     s.lines().next().unwrap_or("").to_string()
 }
 
-impl Runtime {
-    /// Carga toda la configuración con un almacenamiento nuevo
-    /// para los campos de texto.
-    pub fn load(battery: &BatteryService, network: &NetworkService) -> Self {
-        Self::load_with_text_fields(battery, network, Rc::new(RefCell::new(HashMap::new())))
+fn resolve_system_icon_fallback(name: &str) -> PathBuf {
+    if let Ok(path) = assets::icon(name) {
+        return path;
     }
 
-    /// Carga la configuración conservando el almacenamiento
-    /// compartido de los TextField.
-    ///
-    /// Se utiliza al recargar revelation.lua para no perder
-    /// los valores que el usuario haya escrito.
+    let candidates = [name, "application-x-executable", "image-missing"];
+
+    for candidate in candidates {
+        if let Ok(path) = assets::system_icon(candidate) {
+            return path;
+        }
+    }
+
+    PathBuf::new()
+}
+
+impl Runtime {
+    pub fn load(
+        battery: &BatteryService,
+        network: &NetworkService,
+        bluetooth: &BluetoothService,
+        datetime: &TimeService,
+        notifications: &NotificationsService,
+    ) -> Self {
+        Self::load_with_text_fields(
+            battery,
+            network,
+            bluetooth,
+            datetime,
+            notifications,
+            Rc::new(RefCell::new(HashMap::new())),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn load_with_text_fields(
         battery: &BatteryService,
         network: &NetworkService,
+        bluetooth: &BluetoothService,
+        datetime: &TimeService,
+        notifications: &NotificationsService,
         text_fields: Rc<RefCell<HashMap<String, String>>>,
+    ) -> Self {
+        Self::load_with_state(
+            battery,
+            network,
+            bluetooth,
+            datetime,
+            notifications,
+            text_fields,
+            Rc::new(RefCell::new(HashMap::new())),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_with_state(
+        battery: &BatteryService,
+        network: &NetworkService,
+        bluetooth: &BluetoothService,
+        datetime: &TimeService,
+        notifications: &NotificationsService,
+        text_fields: Rc<RefCell<HashMap<String, String>>>,
+        scroll_offsets: Rc<RefCell<HashMap<String, f32>>>,
     ) -> Self {
         let lua = Lua::new();
 
@@ -221,6 +281,9 @@ impl Runtime {
             hyprland,
             battery.clone(),
             network.clone(),
+            bluetooth.clone(),
+            datetime.clone(),
+            notifications.clone(),
             applications.clone(),
             menu.clone(),
             window.clone(),
@@ -235,8 +298,12 @@ impl Runtime {
                 window,
                 battery: battery.clone(),
                 network: network.clone(),
+                bluetooth: bluetooth.clone(),
+                datetime: datetime.clone(),
+                notifications: notifications.clone(),
                 applications,
                 text_fields,
+                scroll_offsets,
             },
 
             Err(error) => {
@@ -256,22 +323,42 @@ impl Runtime {
                     window,
                     battery: battery.clone(),
                     network: network.clone(),
+                    bluetooth: bluetooth.clone(),
+                    datetime: datetime.clone(),
+                    notifications: notifications.clone(),
                     applications,
                     text_fields,
+                    scroll_offsets,
                 }
             }
         }
     }
 
-    /// Devuelve una referencia compartida al estado de los TextField.
-    ///
-    /// Wayland puede conservarla antes de reconstruir Runtime
-    /// durante una recarga de la configuración.
     pub fn shared_text_field_state(&self) -> Rc<RefCell<HashMap<String, String>>> {
         self.text_fields.clone()
     }
 
-    /// Reordena las aplicaciones del dock llamando a `Dock.reorder(from + 1, to + 1)` en Lua.
+    pub fn shared_scroll_state(&self) -> Rc<RefCell<HashMap<String, f32>>> {
+        self.scroll_offsets.clone()
+    }
+
+    pub fn scroll_by(&self, id: &str, delta_y: f32) -> bool {
+        if delta_y.abs() <= f32::EPSILON {
+            return false;
+        }
+
+        let mut map = self.scroll_offsets.borrow_mut();
+        let current = map.get(id).copied().unwrap_or(0.0);
+        let next = (current + delta_y).max(0.0);
+
+        if (next - current).abs() <= f32::EPSILON {
+            return false;
+        }
+
+        map.insert(id.to_string(), next);
+        true
+    }
+
     pub fn reorder_dock(&self, from: usize, to: usize) -> bool {
         if from == to {
             return false;
@@ -304,6 +391,9 @@ impl Runtime {
         hyprland: Rc<RefCell<HyprlandSnapshot>>,
         battery: BatteryService,
         network: NetworkService,
+        bluetooth: BluetoothService,
+        datetime: TimeService,
+        notifications: NotificationsService,
         applications: Rc<RefCell<ApplicationsService>>,
         menu: Rc<RefCell<MenuState>>,
         window: Rc<RefCell<WindowState>>,
@@ -312,30 +402,28 @@ impl Runtime {
         let dir = config::dir();
         let d = dir.to_string_lossy();
 
-        // 1. package.path.
         let package: Table = lua.globals().get("package")?;
         let old: String = package.get("path")?;
 
         package.set("path", format!("{d}/?.lua;{d}/?/init.lua;{old}"))?;
 
-        // 2. Configuración / Tema.
         let cfg_value = load_theme(lua)?;
         lua.globals().set("config", cfg_value.clone())?;
         lua.globals().set("theme", cfg_value)?;
 
-        // 3. Constructores.
         lua.load(PRELUDE).set_name("prelude").exec()?;
 
-        // 4. APIs.
         register_hyprland(lua, hyprland)?;
         register_battery(lua, battery)?;
         register_network(lua, network)?;
+        register_bluetooth(lua, bluetooth)?;
+        register_datetime(lua, datetime)?;
+        register_notifications(lua, notifications)?;
         register_applications(lua, applications)?;
         register_menu(lua, menu)?;
         register_window(lua, window)?;
         register_input(lua, text_fields)?;
 
-        // 5. revelation.lua.
         let path = dir.join("revelation.lua");
 
         let code = fs::read_to_string(&path)
@@ -346,7 +434,6 @@ impl Runtime {
             .set_name(format!("@{}", path.display()))
             .eval()?;
 
-        // 6. Registrar ventanas y popups.
         let mut windows = Vec::new();
         let mut popups = Vec::new();
         let mut names = HashSet::new();
@@ -406,12 +493,10 @@ impl Runtime {
         &self.windows
     }
 
-    /// Actualiza el contenido de un campo de texto.
     pub fn set_text_field_value(&self, id: &str, value: String) {
         self.text_fields.borrow_mut().insert(id.to_string(), value);
     }
 
-    /// Obtiene el contenido actual de un campo.
     pub fn text_field_value(&self, id: &str) -> String {
         self.text_fields
             .borrow()
@@ -420,14 +505,12 @@ impl Runtime {
             .unwrap_or_default()
     }
 
-    /// Elimina el contenido de un campo.
     pub fn clear_text_field(&self, id: &str) {
         self.text_fields
             .borrow_mut()
             .insert(id.to_string(), String::new());
     }
 
-    /// Ejecuta el callback `on_key` de una ventana.
     pub fn handle_window_key(&self, name: &str, key: &str) -> bool {
         let Some(callback) = self
             .windows
@@ -492,9 +575,42 @@ impl Runtime {
         }
     }
 
+    fn sync_bluetooth(&self) {
+        if let Ok(api) = self._lua.globals().get::<Table>("Bluetooth") {
+            let snapshot = self.bluetooth.snapshot();
+
+            if let Err(error) = update_bluetooth_table(&self._lua, &api, &snapshot) {
+                eprintln!("[revelation:bluetooth] {error}");
+            }
+        }
+    }
+
+    fn sync_time(&self) {
+        if let Ok(api) = self._lua.globals().get::<Table>("Time") {
+            let snapshot = self.datetime.snapshot();
+
+            if let Err(error) = update_time_table(&self._lua, &api, &snapshot) {
+                eprintln!("[revelation:datetime] {error}");
+            }
+        }
+    }
+
+    fn sync_notifications(&self) {
+        if let Ok(api) = self._lua.globals().get::<Table>("Notifications") {
+            let snapshot = self.notifications.snapshot();
+
+            if let Err(error) = update_notifications_table(&self._lua, &api, &snapshot) {
+                eprintln!("[revelation:notifications] {error}");
+            }
+        }
+    }
+
     fn run_render(&self, kind: &str, name: &str, function: &Function) -> Node {
         self.sync_battery();
         self.sync_network();
+        self.sync_bluetooth();
+        self.sync_time();
+        self.sync_notifications();
 
         match function
             .call::<Table>(())
@@ -502,6 +618,7 @@ impl Runtime {
         {
             Ok(mut node) => {
                 sync_text_field_values(&mut node, &self.text_fields);
+                sync_scroll_offsets(&mut node, &self.scroll_offsets);
 
                 node
             }
@@ -546,8 +663,6 @@ impl Runtime {
         self.menu.borrow_mut().open = name;
     }
 
-    // ---------- Control de ventanas ----------
-
     pub fn take_window_requests(&self) -> Vec<WindowRequest> {
         std::mem::take(&mut self.window.borrow_mut().requests)
     }
@@ -567,7 +682,7 @@ impl Runtime {
     }
 }
 
-// ---------- Estado persistente de TextField ----------
+// ---------- Estado persistente de TextField y ScrollView ----------
 
 fn sync_text_field_values(node: &mut Node, values: &Rc<RefCell<HashMap<String, String>>>) {
     match node {
@@ -612,6 +727,159 @@ fn sync_text_field_values(node: &mut Node, values: &Rc<RefCell<HashMap<String, S
 
         _ => {}
     }
+}
+
+fn sync_scroll_offsets(node: &mut Node, offsets: &Rc<RefCell<HashMap<String, f32>>>) {
+    match node {
+        Node::ScrollView(scroll) => {
+            let value = {
+                let mut offsets = offsets.borrow_mut();
+
+                *offsets
+                    .entry(scroll.id.clone())
+                    .or_insert(scroll.scroll_y)
+            };
+
+            scroll.scroll_y = value;
+            sync_scroll_offsets(&mut scroll.child, offsets);
+        }
+
+        Node::Container(container) => {
+            for child in &mut container.children {
+                sync_scroll_offsets(child, offsets);
+            }
+        }
+
+        Node::Button(button) => {
+            for child in &mut button.children {
+                sync_scroll_offsets(child, offsets);
+            }
+        }
+
+        Node::Grid(grid) => {
+            for child in &mut grid.children {
+                sync_scroll_offsets(child, offsets);
+            }
+        }
+
+        Node::Absolute(absolute) => {
+            sync_scroll_offsets(&mut absolute.node, offsets);
+        }
+
+        _ => {}
+    }
+}
+
+// ---------- API Notificaciones ----------
+
+fn register_notifications(lua: &Lua, service: NotificationsService) -> mlua::Result<()> {
+    let api = lua.create_table()?;
+
+    update_notifications_table(lua, &api, &service.snapshot())?;
+
+    {
+        let service = service.clone();
+        let api_table = api.clone();
+
+        let update = lua.create_function(move |lua, ()| {
+            let snapshot = service.snapshot();
+            update_notifications_table(lua, &api_table, &snapshot)?;
+            Ok(true)
+        })?;
+
+        api.set("update", update)?;
+    }
+
+    {
+        let service = service.clone();
+        let invoke = lua.create_function(move |_, (id, action_key): (u32, Option<String>)| {
+            let key = action_key.unwrap_or_else(|| "default".to_string());
+            Ok(service.invoke(id, &key))
+        })?;
+        api.set("invoke", invoke)?;
+    }
+
+    {
+        let service = service.clone();
+        let dismiss = lua.create_function(move |_, id: u32| Ok(service.dismiss(id)))?;
+        api.set("dismiss", dismiss)?;
+    }
+
+    {
+        let service = service.clone();
+        let clear_toasts = lua.create_function(move |_, ()| {
+            service.clear_toasts();
+            Ok(true)
+        })?;
+        api.set("clearToasts", clear_toasts)?;
+    }
+
+    {
+        let service = service.clone();
+        let clear = lua.create_function(move |_, ()| {
+            service.clear_all();
+            Ok(true)
+        })?;
+        api.set("clear", clear)?;
+    }
+
+    {
+        let service = service.clone();
+        let mark_read = lua.create_function(move |_, ()| {
+            service.mark_all_read();
+            Ok(true)
+        })?;
+        api.set("markAllRead", mark_read)?;
+    }
+
+    lua.globals().set("Notifications", api)?;
+
+    Ok(())
+}
+
+fn notification_to_lua(lua: &Lua, item: &Notification) -> mlua::Result<Table> {
+    let table = lua.create_table()?;
+    table.set("id", item.id)?;
+    table.set("appName", item.app_name.as_str())?;
+    table.set("summary", item.summary.as_str())?;
+    table.set("body", item.body.as_str())?;
+    table.set("icon", item.icon.as_str())?;
+    table.set("urgency", item.urgency)?;
+    table.set("expireTimeoutMs", item.expire_timeout_ms)?;
+    table.set("desktopEntry", item.desktop_entry.as_deref())?;
+    table.set("timestamp", item.timestamp)?;
+
+    let actions = lua.create_table()?;
+    for (index, action) in item.actions.iter().enumerate() {
+        let act_table = lua.create_table()?;
+        act_table.set("key", action.key.as_str())?;
+        act_table.set("label", action.label.as_str())?;
+        actions.set(index + 1, act_table)?;
+    }
+    table.set("actions", actions)?;
+
+    Ok(table)
+}
+
+fn notifications_list_to_lua(lua: &Lua, items: &[Notification]) -> mlua::Result<Table> {
+    let table = lua.create_table()?;
+    for (index, item) in items.iter().enumerate() {
+        table.set(index + 1, notification_to_lua(lua, item)?)?;
+    }
+    Ok(table)
+}
+
+fn update_notifications_table(
+    lua: &Lua,
+    table: &Table,
+    snapshot: &NotificationsSnapshot,
+) -> mlua::Result<()> {
+    table.set("toasts", notifications_list_to_lua(lua, &snapshot.toasts)?)?;
+    table.set("history", notifications_list_to_lua(lua, &snapshot.history)?)?;
+    table.set("toastCount", snapshot.toasts.len())?;
+    table.set("count", snapshot.history.len())?;
+    table.set("unreadCount", snapshot.unread_count)?;
+    Ok(())
 }
 
 // ---------- API Input de Lua ----------
@@ -1082,6 +1350,241 @@ fn update_network_table(lua: &Lua, table: &Table, snapshot: &NetworkSnapshot) ->
     Ok(())
 }
 
+// ---------- API de Bluetooth ----------
+
+fn register_bluetooth(lua: &Lua, service: BluetoothService) -> mlua::Result<()> {
+    let api = lua.create_table()?;
+
+    update_bluetooth_table(lua, &api, &service.snapshot())?;
+
+    {
+        let service = service.clone();
+        let api_table = api.clone();
+
+        let update = lua.create_function(move |lua, ()| {
+            let snapshot = service.snapshot();
+            update_bluetooth_table(lua, &api_table, &snapshot)?;
+            Ok(true)
+        })?;
+
+        api.set("update", update)?;
+    }
+
+    {
+        let service = service.clone();
+
+        let refresh = lua.create_function(move |_, ()| {
+            service.refresh().map_err(mlua::Error::runtime)?;
+            Ok(true)
+        })?;
+
+        api.set("refresh", refresh)?;
+    }
+
+    {
+        let service = service.clone();
+
+        let enable = lua.create_function(move |_, enabled: bool| {
+            service.enable(enabled).map_err(mlua::Error::runtime)?;
+            Ok(true)
+        })?;
+
+        api.set("enable", enable)?;
+    }
+
+    {
+        let service = service.clone();
+
+        let toggle = lua.create_function(move |_, ()| {
+            service.toggle().map_err(mlua::Error::runtime)?;
+            Ok(true)
+        })?;
+
+        api.set("toggle", toggle)?;
+    }
+
+    {
+        let service = service.clone();
+
+        let scan = lua.create_function(move |_, ()| {
+            service.scan().map_err(mlua::Error::runtime)?;
+            Ok(true)
+        })?;
+
+        api.set("scan", scan)?;
+    }
+
+    {
+        let service = service.clone();
+
+        let connect = lua.create_function(move |_, address: String| {
+            service.connect(&address).map_err(mlua::Error::runtime)?;
+            Ok(true)
+        })?;
+
+        api.set("connect", connect)?;
+    }
+
+    {
+        let service = service.clone();
+
+        let disconnect = lua.create_function(move |_, address: Option<String>| {
+            service
+                .disconnect(address.as_deref())
+                .map_err(mlua::Error::runtime)?;
+            Ok(true)
+        })?;
+
+        api.set("disconnect", disconnect)?;
+    }
+
+    {
+        let service = service.clone();
+
+        let forget = lua.create_function(move |_, address: String| {
+            service.forget(&address).map_err(mlua::Error::runtime)?;
+            Ok(true)
+        })?;
+
+        api.set("forget", forget)?;
+    }
+
+    lua.globals().set("Bluetooth", api)?;
+
+    Ok(())
+}
+
+fn bluetooth_device_to_lua(lua: &Lua, device: &BluetoothDevice) -> mlua::Result<Table> {
+    let item = lua.create_table()?;
+    item.set("address", device.address.as_str())?;
+    item.set("name", device.name.as_str())?;
+    item.set("icon", device.icon.as_str())?;
+    item.set("connected", device.connected)?;
+    item.set("paired", device.paired)?;
+    item.set("trusted", device.trusted)?;
+    item.set("rssi", device.rssi)?;
+    Ok(item)
+}
+
+fn update_bluetooth_table(
+    lua: &Lua,
+    table: &Table,
+    snapshot: &BluetoothSnapshot,
+) -> mlua::Result<()> {
+    table.set("available", snapshot.available)?;
+    table.set("powered", snapshot.powered)?;
+    table.set("scanning", snapshot.scanning)?;
+    table.set("controllerName", snapshot.controller_name.as_str())?;
+    table.set("busy", snapshot.busy)?;
+    table.set("lastError", snapshot.last_error.as_str())?;
+
+    match &snapshot.connected_device {
+        Some(device) => table.set("connectedDevice", bluetooth_device_to_lua(lua, device)?)?,
+        None => table.set("connectedDevice", Value::Nil)?,
+    }
+
+    let paired_devices = lua.create_table()?;
+    for (index, device) in snapshot.paired_devices.iter().enumerate() {
+        paired_devices.set(index + 1, bluetooth_device_to_lua(lua, device)?)?;
+    }
+    table.set("pairedDevices", paired_devices)?;
+
+    let available_devices = lua.create_table()?;
+    for (index, device) in snapshot.available_devices.iter().enumerate() {
+        available_devices.set(index + 1, bluetooth_device_to_lua(lua, device)?)?;
+    }
+    table.set("availableDevices", available_devices)?;
+
+    Ok(())
+}
+
+// ---------- API de tiempo, calendario y clima ----------
+
+fn register_datetime(lua: &Lua, service: TimeService) -> mlua::Result<()> {
+    let api = lua.create_table()?;
+
+    update_time_table(lua, &api, &service.snapshot())?;
+
+    {
+        let service = service.clone();
+        let api_table = api.clone();
+
+        let update = lua.create_function(move |lua, ()| {
+            let snapshot = service.snapshot();
+            update_time_table(lua, &api_table, &snapshot)?;
+            Ok(true)
+        })?;
+
+        api.set("update", update)?;
+    }
+
+    {
+        let service = service.clone();
+        let api_table = api.clone();
+
+        let refresh = lua.create_function(move |lua, ()| {
+            service.refresh().map_err(mlua::Error::runtime)?;
+            let snapshot = service.snapshot();
+            update_time_table(lua, &api_table, &snapshot)?;
+            Ok(true)
+        })?;
+
+        api.set("refresh", refresh)?;
+    }
+
+    lua.globals().set("Time", api)?;
+
+    Ok(())
+}
+
+fn update_time_table(lua: &Lua, table: &Table, snapshot: &TimeSnapshot) -> mlua::Result<()> {
+    table.set("mode", snapshot.mode.as_str())?;
+    table.set("display", snapshot.display.as_str())?;
+
+    table.set("time", snapshot.time.as_str())?;
+    table.set("hour", snapshot.hour.as_str())?;
+    table.set("minutes", snapshot.minutes.as_str())?;
+    table.set("meridiem", snapshot.meridiem.as_str())?;
+
+    table.set("date", snapshot.date.as_str())?;
+    table.set("shortDate", snapshot.short_date.as_str())?;
+    table.set("calendarTitle", snapshot.calendar_title.as_str())?;
+
+    table.set("year", snapshot.year)?;
+    table.set("month", snapshot.month)?;
+    table.set("day", snapshot.day)?;
+    table.set("weekday", snapshot.weekday)?;
+    table.set("daysInMonth", snapshot.days_in_month)?;
+
+    let calendar_days = lua.create_table()?;
+    for (index, item) in snapshot.calendar_days.iter().enumerate() {
+        let day_table = lua.create_table()?;
+        day_table.set("day", item.day)?;
+        day_table.set("month", item.month)?;
+        day_table.set("year", item.year)?;
+        day_table.set("inCurrentMonth", item.in_current_month)?;
+        day_table.set("isToday", item.is_today)?;
+        calendar_days.set(index + 1, day_table)?;
+    }
+    table.set("calendarDays", calendar_days)?;
+
+    table.set("uptime", snapshot.uptime.as_str())?;
+    table.set("uptimeSeconds", snapshot.uptime_seconds)?;
+
+    let weather_table = lua.create_table()?;
+    weather_table.set("available", snapshot.weather.available)?;
+    weather_table.set("city", snapshot.weather.city.as_str())?;
+    weather_table.set("temperature", snapshot.weather.temperature)?;
+    weather_table.set("apparentTemperature", snapshot.weather.apparent_temperature)?;
+    weather_table.set("weatherCode", snapshot.weather.weather_code)?;
+    weather_table.set("condition", snapshot.weather.condition.as_str())?;
+    weather_table.set("icon", snapshot.weather.icon.as_str())?;
+    weather_table.set("isDay", snapshot.weather.is_day)?;
+    table.set("weather", weather_table)?;
+
+    Ok(())
+}
+
 // ---------- API de aplicaciones ----------
 
 fn application_to_lua(lua: &Lua, application: &Application) -> mlua::Result<Table> {
@@ -1540,6 +2043,10 @@ fn parse_popup(module: &Table, w: &Table, render_fn: Function) -> mlua::Result<P
         cfg.anchor = v;
     }
 
+    if let Some(v) = w.get::<Option<u32>>("width")? {
+        cfg.width = Some(v);
+    }
+
     let margin = parse_spacing(w, "margin")?;
 
     cfg.margin = (
@@ -1560,7 +2067,9 @@ fn parse_popup(module: &Table, w: &Table, render_fn: Function) -> mlua::Result<P
         );
     }
 
-    if let Some(v) = w.get::<Option<bool>>("close_on_select")? {
+    if let Some(v) = opt_str(w, "close_on_select")? {
+        cfg.close_on_select = v == "true";
+    } else if let Some(v) = w.get::<Option<bool>>("close_on_select")? {
         cfg.close_on_select = v;
     }
 
@@ -1586,6 +2095,9 @@ fn error_node(msg: &str) -> Node {
         padding: ui::Spacing::all(10.0),
         margin: ui::Spacing::default(),
         background: Some([20, 20, 20, 230]),
+        border_color: None,
+        border_center_color: None,
+        border_width: 0.0,
         radius: 0.0,
         clip: false,
         align: Align::Center,
@@ -1599,11 +2111,44 @@ fn error_node(msg: &str) -> Node {
             false,
             0.0,
             TextAlign::Left,
+            true,
+            None,
         )],
     })
 }
 
 // ---------- Lua → árbol de Rust ----------
+
+fn opt_string_loose(t: &Table, key: &str) -> mlua::Result<Option<String>> {
+    match t.get::<Value>(key)? {
+        Value::Nil | Value::Boolean(_) => Ok(None),
+        Value::String(s) => Ok(Some(s.to_str()?.to_string())),
+        Value::Integer(i) => Ok(Some(i.to_string())),
+        Value::Number(n) => Ok(Some(n.to_string())),
+        other => Err(mlua::Error::runtime(format!(
+            "{key}: tipo inesperado ({})",
+            other.type_name()
+        ))),
+    }
+}
+
+fn opt_bool_or_wrap(t: &Table, key: &str) -> mlua::Result<bool> {
+    match t.get::<Value>(key)? {
+        Value::Nil => Ok(false),
+        Value::Boolean(b) => Ok(b),
+        Value::String(s) => match s.to_str()?.trim().to_lowercase().as_str() {
+            "true" | "1" | "yes" | "word" | "char" | "wrap" => Ok(true),
+            "false" | "0" | "no" | "none" | "nowrap" => Ok(false),
+            other => Err(mlua::Error::runtime(format!(
+                "{key}: valor inválido \"{other}\""
+            ))),
+        },
+        other => Err(mlua::Error::runtime(format!(
+            "{key}: tipo inesperado ({})",
+            other.type_name()
+        ))),
+    }
+}
 
 fn opt_f32(t: &Table, key: &str) -> mlua::Result<Option<f32>> {
     t.get::<Option<f32>>(key)
@@ -1633,7 +2178,7 @@ fn parse_spacing(t: &Table, key: &str) -> mlua::Result<ui::Spacing> {
 }
 
 fn parse_dim(t: &Table, key: &str) -> mlua::Result<Dim> {
-    let Some(s) = t.get::<Option<String>>(key)? else {
+    let Some(s) = opt_string_loose(t, key)? else {
         return Ok(Dim::Auto);
     };
 
@@ -1682,12 +2227,12 @@ fn parse_dims(t: &Table) -> mlua::Result<(Dim, Dim)> {
 }
 
 fn opt_str(t: &Table, key: &str) -> mlua::Result<Option<String>> {
-    t.get::<Option<String>>(key)
+    opt_string_loose(t, key)
 }
 
 fn opt_color(t: &Table, keys: &[&str]) -> mlua::Result<Option<[u8; 4]>> {
     for key in keys {
-        if let Some(value) = t.get::<Option<String>>(*key)? {
+        if let Some(value) = opt_string_loose(t, key)? {
             if let Some(color) = ui::parse_color(&value) {
                 return Ok(Some(color));
             }
@@ -1749,7 +2294,7 @@ fn parse_children(t: &Table) -> mlua::Result<Vec<Node>> {
 // ---------- Posicionamiento absoluto ----------
 
 fn parse_offset(t: &Table, key: &str) -> mlua::Result<Option<Offset>> {
-    let Some(s) = t.get::<Option<String>>(key)? else {
+    let Some(s) = opt_string_loose(t, key)? else {
         return Ok(None);
     };
 
@@ -1836,6 +2381,19 @@ fn parse_container(t: &Table, kind: Kind, allow_background: bool) -> mlua::Resul
         } else {
             None
         },
+        border_color: if allow_background {
+            opt_color(t, &["border_color", "borderColor"])?
+        } else {
+            None
+        },
+        border_center_color: if allow_background {
+            opt_color(t, &["border_center_color", "borderCenterColor"])?
+        } else {
+            None
+        },
+        border_width: opt_f32(t, "border_width")?
+            .or(opt_f32(t, "borderWidth")?)
+            .unwrap_or(1.0),
         radius: opt_f32(t, "radius")?.unwrap_or(0.0),
         clip: t.get::<Option<bool>>("clip")?.unwrap_or(false),
         align: parse_align(opt_str(t, "align")?, default_align),
@@ -1862,7 +2420,7 @@ fn parse_button(t: &Table) -> mlua::Result<Node> {
         .map(|idx| idx.saturating_sub(1));
 
     let icon = match opt_str(t, "icon")? {
-        Some(name) => Some(assets::icon(&name).map_err(mlua::Error::runtime)?),
+        Some(name) => Some(resolve_system_icon_fallback(&name)),
         None => None,
     };
 
@@ -2058,6 +2616,89 @@ fn parse_text_field(t: &Table) -> mlua::Result<Node> {
     }))
 }
 
+// ---------- Slider ----------
+
+fn parse_slider(t: &Table) -> mlua::Result<Node> {
+    let (width, height) = parse_dims(t)?;
+
+    let min = opt_f32(t, "min")?.unwrap_or(0.0);
+    let max = opt_f32(t, "max")?.unwrap_or(100.0);
+    let value = opt_f32(t, "value")?.unwrap_or(min);
+    let step = opt_f32(t, "step")?;
+
+    let on_change = match t.get::<Option<Function>>("on_change")? {
+        Some(function) => Some(function),
+        None => t.get::<Option<Function>>("onChange")?,
+    };
+
+    Ok(Node::Slider(Slider {
+        id: opt_str(t, "id")?.unwrap_or_else(|| "slider".into()),
+        value,
+        min,
+        max,
+        step,
+        width,
+        height,
+        track_height: opt_f32(t, "track_height")?
+            .or(opt_f32(t, "trackHeight")?)
+            .unwrap_or(6.0),
+        thumb_radius: opt_f32(t, "thumb_radius")?
+            .or(opt_f32(t, "thumbRadius")?)
+            .unwrap_or(8.0),
+        track_color: opt_color(t, &["track_color", "trackColor", "background"])?
+            .unwrap_or([255, 255, 255, 45]),
+        active_color: opt_color(t, &["active_color", "activeColor", "color", "accent"])?
+            .unwrap_or([127, 212, 236, 255]),
+        thumb_color: opt_color(t, &["thumb_color", "thumbColor"])?
+            .unwrap_or([255, 255, 255, 255]),
+        on_change,
+    }))
+}
+
+// ---------- Switch ----------
+
+fn parse_switch(t: &Table) -> mlua::Result<Node> {
+    let (width, height) = parse_dims(t)?;
+
+    let value = t
+        .get::<Option<bool>>("value")?
+        .or(t.get::<Option<bool>>("checked")?)
+        .or(t.get::<Option<bool>>("active")?)
+        .unwrap_or(false);
+
+    let on_change = match t.get::<Option<Function>>("on_change")? {
+        Some(function) => Some(function),
+        None => t
+            .get::<Option<Function>>("onChange")?
+            .or(t.get::<Option<Function>>("onToggle")?),
+    };
+
+    Ok(Node::Switch(Switch {
+        id: opt_str(t, "id")?.unwrap_or_else(|| "switch".into()),
+        value,
+        width,
+        height,
+        thumb_padding: opt_f32(t, "thumb_padding")?
+            .or(opt_f32(t, "thumbPadding")?)
+            .unwrap_or(2.0),
+        active_color: opt_color(t, &["active_color", "activeColor", "color", "accent"])?
+            .unwrap_or([43, 130, 246, 255]),
+        inactive_color: opt_color(
+            t,
+            &[
+                "inactive_color",
+                "inactiveColor",
+                "track_color",
+                "trackColor",
+                "background",
+            ],
+        )?
+        .unwrap_or([255, 255, 255, 46]),
+        thumb_color: opt_color(t, &["thumb_color", "thumbColor"])?.unwrap_or([255, 255, 255, 255]),
+        on_change,
+    }))
+}
+
 // ---------- Rutas ----------
 
 fn resolve_path(p: &str) -> PathBuf {
@@ -2080,7 +2721,7 @@ fn parse_svg(t: &Table) -> mlua::Result<Node> {
     let path = if let Some(path) = opt_str(t, "path")? {
         resolve_path(&path)
     } else if let Some(name) = opt_str(t, "icon")? {
-        assets::system_icon(&name).map_err(mlua::Error::runtime)?
+        resolve_system_icon_fallback(&name)
     } else {
         return Err(mlua::Error::runtime("Svg necesita `path` o `icon`"));
     };
@@ -2129,7 +2770,7 @@ fn parse_image(t: &Table) -> mlua::Result<Node> {
 // ---------- Parse por tipo de componente ----------
 
 fn parse_node_kind(t: &Table) -> mlua::Result<Node> {
-    let kind: Option<String> = t.get("type")?;
+    let kind: Option<String> = opt_str(t, "type")?;
 
     let kind = kind.ok_or_else(|| {
         mlua::Error::runtime("render() debe devolver un componente: Row{...}, Text{...}, etc.")
@@ -2144,6 +2785,8 @@ fn parse_node_kind(t: &Table) -> mlua::Result<Node> {
                 .unwrap_or(if bold { 700 } else { 400 });
 
             let align = parse_text_align(opt_str(t, "align")?.or(opt_str(t, "text_align")?));
+            let wrap = opt_bool_or_wrap(t, "wrap")?;
+            let max_width = opt_f32(t, "max_width")?.or(opt_f32(t, "maxWidth")?);
 
             Ok(Node::text(
                 opt_str(t, "text")?.unwrap_or_default(),
@@ -2154,6 +2797,8 @@ fn parse_node_kind(t: &Table) -> mlua::Result<Node> {
                 t.get::<Option<bool>>("italic")?.unwrap_or(false),
                 opt_f32(t, "letter_spacing")?.unwrap_or(0.0),
                 align,
+                wrap,
+                max_width,
             ))
         }
 
@@ -2176,6 +2821,10 @@ fn parse_node_kind(t: &Table) -> mlua::Result<Node> {
         "scroll_view" | "scrollview" => parse_scroll_view(t),
 
         "text_field" | "textfield" => parse_text_field(t),
+
+        "slider" => parse_slider(t),
+
+        "switch" => parse_switch(t),
 
         other => Err(mlua::Error::runtime(format!(
             "componente desconocido: {other}"

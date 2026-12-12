@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use mlua::Function;
 use tiny_skia::{
-    FillRule, FilterQuality, Paint, Path as SkPath, PathBuilder, Pattern, Pixmap, Rect, SpreadMode,
-    Transform,
+    FillRule, FilterQuality, GradientStop, LinearGradient, Paint, Path as SkPath, PathBuilder,
+    Pattern, Pixmap, Rect, SpreadMode, Stroke, Transform,
 };
 
 use crate::{font, svg};
@@ -112,6 +112,9 @@ pub struct Container {
     pub padding: Spacing,
     pub margin: Spacing,
     pub background: Option<[u8; 4]>,
+    pub border_color: Option<[u8; 4]>,
+    pub border_center_color: Option<[u8; 4]>,
+    pub border_width: f32,
     pub radius: f32,
     pub clip: bool,
     pub align: Align,
@@ -204,6 +207,73 @@ pub struct TextField {
     pub cursor_color: [u8; 4],
 }
 
+pub struct Slider {
+    pub id: String,
+    pub value: f32,
+    pub min: f32,
+    pub max: f32,
+    pub step: Option<f32>,
+    pub width: Dim,
+    pub height: Dim,
+    pub track_height: f32,
+    pub thumb_radius: f32,
+    pub track_color: [u8; 4],
+    pub active_color: [u8; 4],
+    pub thumb_color: [u8; 4],
+    pub on_change: Option<Function>,
+}
+
+impl Slider {
+    pub fn normalized(&self) -> f32 {
+        let span = self.max - self.min;
+        if span.abs() <= f32::EPSILON {
+            0.0
+        } else {
+            ((self.value - self.min) / span).clamp(0.0, 1.0)
+        }
+    }
+
+    pub fn value_from_ratio(&self, ratio: f32) -> f32 {
+        let r = ratio.clamp(0.0, 1.0);
+        let mut raw = self.min + r * (self.max - self.min);
+        if let Some(step) = self.step {
+            if step > 0.0 {
+                let steps = ((raw - self.min) / step).round();
+                raw = self.min + steps * step;
+            }
+        }
+        raw.clamp(self.min.min(self.max), self.min.max(self.max))
+    }
+}
+
+pub struct Switch {
+    pub id: String,
+    pub value: bool,
+    pub width: Dim,
+    pub height: Dim,
+    pub thumb_padding: f32,
+    pub active_color: [u8; 4],
+    pub inactive_color: [u8; 4],
+    pub thumb_color: [u8; 4],
+    pub on_change: Option<Function>,
+}
+
+impl Switch {
+    fn width_or_default(&self) -> f32 {
+        match self.width {
+            Dim::Px(v) => v,
+            _ => 42.0,
+        }
+    }
+
+    fn height_or_default(&self) -> f32 {
+        match self.height {
+            Dim::Px(v) => v,
+            _ => 22.0,
+        }
+    }
+}
+
 pub struct TooltipNode {
     pub text: String,
     pub anchor_x: Option<f32>,
@@ -244,6 +314,8 @@ pub enum Node {
         italic: bool,
         letter_spacing: f32,
         align: TextAlign,
+        wrap: bool,
+        max_width: Option<f32>,
         measured: (f32, f32),
     },
     Container(Container),
@@ -256,6 +328,8 @@ pub enum Node {
     Grid(Grid),
     ScrollView(ScrollView),
     TextField(TextField),
+    Slider(Slider),
+    Switch(Switch),
     Tooltip(TooltipNode),
     Absolute(AbsoluteNode),
 }
@@ -270,6 +344,8 @@ impl Node {
             Node::Grid(grid) => (grid.width, grid.height),
             Node::ScrollView(scroll) => (scroll.width, scroll.height),
             Node::TextField(field) => (field.width, field.height),
+            Node::Slider(slider) => (slider.width, slider.height),
+            Node::Switch(sw) => (sw.width, sw.height),
             Node::Tooltip(_) => (Dim::Auto, Dim::Auto),
             Node::Absolute(absolute) => absolute.node.dims(),
             _ => (Dim::Auto, Dim::Auto),
@@ -290,8 +366,23 @@ impl Node {
         italic: bool,
         letter_spacing: f32,
         align: TextAlign,
+        wrap: bool,
+        max_width: Option<f32>,
     ) -> Node {
-        let measured = font::measure_styled(&text, size, &font, weight, italic, letter_spacing);
+        let measured = if wrap {
+            let (w, h, _) = measure_wrapped_lines(
+                &text,
+                max_width.unwrap_or(f32::INFINITY),
+                size,
+                &font,
+                weight,
+                italic,
+                letter_spacing,
+            );
+            (w, h)
+        } else {
+            font::measure_styled(&text, size, &font, weight, italic, letter_spacing)
+        };
 
         Node::Text {
             text,
@@ -302,9 +393,171 @@ impl Node {
             italic,
             letter_spacing,
             align,
+            wrap,
+            max_width,
             measured,
         }
     }
+}
+
+// ---------- Ajuste de texto (wrap) ----------
+
+fn wrap_lines(
+    text: &str,
+    max_w: f32,
+    size: f32,
+    font_family: &str,
+    weight: u16,
+    italic: bool,
+    letter_spacing: f32,
+) -> Vec<(String, f32, f32)> {
+    if text.is_empty() {
+        let (_, h) = font::measure_styled(" ", size, font_family, weight, italic, letter_spacing);
+        return vec![(String::new(), 0.0, h.max(size * 1.2))];
+    }
+
+    let limit = if max_w.is_finite() && max_w > 0.0 {
+        max_w
+    } else {
+        f32::INFINITY
+    };
+
+    let mut lines: Vec<String> = Vec::new();
+
+    for paragraph in text.split('\n') {
+        if !limit.is_finite() {
+            lines.push(paragraph.to_string());
+            continue;
+        }
+
+        let mut current = String::new();
+        for word in paragraph.split_inclusive(' ') {
+            let candidate = if current.is_empty() {
+                word.to_string()
+            } else {
+                format!("{current}{word}")
+            };
+
+            let (cw, _) = font::measure_styled(
+                candidate.trim_end_matches(' '),
+                size,
+                font_family,
+                weight,
+                italic,
+                letter_spacing,
+            );
+
+            if cw <= limit || current.is_empty() {
+                if cw <= limit {
+                    current = candidate;
+                } else {
+                    let mut part = String::new();
+                    for ch in word.chars() {
+                        let mut next = part.clone();
+                        next.push(ch);
+                        let (pw, _) = font::measure_styled(
+                            next.trim_end_matches(' '),
+                            size,
+                            font_family,
+                            weight,
+                            italic,
+                            letter_spacing,
+                        );
+                        if pw > limit && !part.is_empty() {
+                            lines.push(part.trim_end_matches(' ').to_string());
+                            part = ch.to_string();
+                        } else {
+                            part = next;
+                        }
+                    }
+                    if !part.is_empty() {
+                        let trimmed = part.trim_end_matches(' ');
+                        let (tw, _) = font::measure_styled(
+                            trimmed,
+                            size,
+                            font_family,
+                            weight,
+                            italic,
+                            letter_spacing,
+                        );
+                        if tw <= limit {
+                            current = part;
+                        } else {
+                            lines.push(trimmed.to_string());
+                            current.clear();
+                        }
+                    }
+                }
+            } else {
+                lines.push(current.trim_end_matches(' ').to_string());
+                let trimmed_word = word.trim_start_matches(' ');
+                let (ww, _) = font::measure_styled(
+                    trimmed_word.trim_end_matches(' '),
+                    size,
+                    font_family,
+                    weight,
+                    italic,
+                    letter_spacing,
+                );
+                if ww <= limit {
+                    current = trimmed_word.to_string();
+                } else {
+                    let mut part = String::new();
+                    for ch in trimmed_word.chars() {
+                        let mut next = part.clone();
+                        next.push(ch);
+                        let (pw, _) = font::measure_styled(
+                            next.trim_end_matches(' '),
+                            size,
+                            font_family,
+                            weight,
+                            italic,
+                            letter_spacing,
+                        );
+                        if pw > limit && !part.is_empty() {
+                            lines.push(part.trim_end_matches(' ').to_string());
+                            part = ch.to_string();
+                        } else {
+                            part = next;
+                        }
+                    }
+                    current = part;
+                }
+            }
+        }
+
+        lines.push(current.trim_end_matches(' ').to_string());
+    }
+
+    lines
+        .into_iter()
+        .map(|line| {
+            let (lw, lh) =
+                font::measure_styled(&line, size, font_family, weight, italic, letter_spacing);
+            (line, lw, lh.max(size * 1.2))
+        })
+        .collect()
+}
+
+fn measure_wrapped_lines(
+    text: &str,
+    max_w: f32,
+    size: f32,
+    font_family: &str,
+    weight: u16,
+    italic: bool,
+    letter_spacing: f32,
+) -> (f32, f32, Vec<(String, f32, f32)>) {
+    let wrapped = wrap_lines(text, max_w, size, font_family, weight, italic, letter_spacing);
+    let mut max_line_w: f32 = 0.0;
+    let mut total_h: f32 = 0.0;
+
+    for (_, lw, lh) in &wrapped {
+        max_line_w = max_line_w.max(*lw);
+        total_h += *lh;
+    }
+
+    (max_line_w, total_h, wrapped)
 }
 
 // ---------- Interacción ----------
@@ -347,6 +600,62 @@ impl TextFieldHit {
 }
 
 #[derive(Clone)]
+pub struct SliderHit {
+    pub id: String,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub min: f32,
+    pub max: f32,
+    pub step: Option<f32>,
+    pub on_change: Option<Function>,
+}
+
+impl SliderHit {
+    pub fn contains(&self, px: f64, py: f64) -> bool {
+        let (px, py) = (px as f32, py as f32);
+
+        px >= self.x && px < self.x + self.w && py >= self.y && py < self.y + self.h
+    }
+
+    pub fn value_at(&self, px: f64) -> f32 {
+        let ratio = if self.w <= 0.0 {
+            0.0
+        } else {
+            ((px as f32 - self.x) / self.w).clamp(0.0, 1.0)
+        };
+        let mut raw = self.min + ratio * (self.max - self.min);
+        if let Some(step) = self.step {
+            if step > 0.0 {
+                let steps = ((raw - self.min) / step).round();
+                raw = self.min + steps * step;
+            }
+        }
+        raw.clamp(self.min.min(self.max), self.min.max(self.max))
+    }
+}
+
+#[derive(Clone)]
+pub struct SwitchHit {
+    pub id: String,
+    pub value: bool,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub on_change: Option<Function>,
+}
+
+impl SwitchHit {
+    pub fn contains(&self, px: f64, py: f64) -> bool {
+        let (px, py) = (px as f32, py as f32);
+
+        px >= self.x && px < self.x + self.w && py >= self.y && py < self.y + self.h
+    }
+}
+
+#[derive(Clone)]
 pub struct ScrollHit {
     pub id: String,
     pub x: f32,
@@ -370,6 +679,8 @@ pub struct DrawCtx {
     pub pressed: Option<usize>,
     pub hits: Vec<Hit>,
     pub text_fields: Vec<TextFieldHit>,
+    pub sliders: Vec<SliderHit>,
+    pub switches: Vec<SwitchHit>,
     pub scroll_areas: Vec<ScrollHit>,
     pub focused_text: Option<String>,
     pub dragging_hit: Option<usize>,
@@ -436,6 +747,14 @@ fn dim_alloc(dim: Dim, allotted: f32) -> Option<f32> {
     }
 }
 
+fn safe_svg_size(path: &Path, w: Option<f32>, h: Option<f32>) -> (f32, f32) {
+    if path.as_os_str().is_empty() || !path.exists() {
+        return (0.0, 0.0);
+    }
+
+    svg::size_for(path, w, h)
+}
+
 // ---------- Medición ----------
 
 struct ButtonLayout {
@@ -466,11 +785,10 @@ fn button_layout(b: &Button) -> ButtonLayout {
 
     let text = b.text_measured;
 
-    let icon = b
-        .icon
-        .as_ref()
-        .map(|p| svg::size_for(p, None, Some(b.icon_size)));
-
+    let icon = b.icon.as_ref().and_then(|p| {
+        let (iw, ih) = safe_svg_size(p, None, Some(b.icon_size));
+        (iw > 0.0 && ih > 0.0).then_some((iw, ih))
+    });
     let mut w = text.0;
     let mut h = text.1;
 
@@ -595,7 +913,34 @@ fn scroll_content_size(scroll: &ScrollView) -> (f32, f32) {
 
 pub fn measure_in(node: &Node, aw: Option<f32>, ah: Option<f32>) -> (f32, f32) {
     match node {
-        Node::Text { measured, .. } => *measured,
+        Node::Text {
+            text,
+            size,
+            font,
+            weight,
+            italic,
+            letter_spacing,
+            wrap,
+            max_width,
+            measured,
+            ..
+        } => {
+            if *wrap {
+                let limit = max_width.or(aw).unwrap_or(f32::INFINITY);
+                let (w, h, _) = measure_wrapped_lines(
+                    text,
+                    limit,
+                    *size,
+                    font,
+                    *weight,
+                    *italic,
+                    *letter_spacing,
+                );
+                (w, h)
+            } else {
+                *measured
+            }
+        }
 
         Node::Spacer { .. } => (0.0, 0.0),
 
@@ -612,7 +957,7 @@ pub fn measure_in(node: &Node, aw: Option<f32>, ah: Option<f32>) -> (f32, f32) {
             )
         }
 
-        Node::Svg(s) => svg::size_for(&s.path, dim_hint(s.width, aw), dim_hint(s.height, ah)),
+        Node::Svg(s) => safe_svg_size(&s.path, dim_hint(s.width, aw), dim_hint(s.height, ah)),
 
         Node::Image(image) => (
             resolve(image.width, aw, image.pixmap.width() as f32),
@@ -674,6 +1019,25 @@ pub fn measure_in(node: &Node, aw: Option<f32>, ah: Option<f32>) -> (f32, f32) {
                 resolve(field.width, aw, measured.0 + field.padding * 2.0),
                 resolve(field.height, ah, measured.1 + field.padding * 2.0),
             )
+        }
+
+        Node::Slider(slider) => {
+            let natural_h = slider.height_or_default();
+            (resolve(slider.width, aw, 160.0), resolve(slider.height, ah, natural_h))
+        }
+
+        Node::Switch(sw) => (
+            resolve(sw.width, aw, sw.width_or_default()),
+            resolve(sw.height, ah, sw.height_or_default()),
+        ),
+    }
+}
+
+impl Slider {
+    fn height_or_default(&self) -> f32 {
+        match self.height {
+            Dim::Px(v) => v,
+            _ => (self.thumb_radius * 2.0).max(self.track_height).max(20.0),
         }
     }
 }
@@ -750,34 +1114,73 @@ pub fn draw(node: &Node, pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, ctx: &
             italic,
             letter_spacing,
             align,
+            wrap,
+            max_width,
             measured,
         } => {
-            let (tw, th) = *measured;
+            if *wrap {
+                let limit = max_width.unwrap_or(w);
+                let (_, total_h, lines) = measure_wrapped_lines(
+                    text,
+                    limit,
+                    *size,
+                    font,
+                    *weight,
+                    *italic,
+                    *letter_spacing,
+                );
 
-            let text_x = match align {
-                TextAlign::Left => x,
-                TextAlign::Center => x + (w - tw) / 2.0,
-                TextAlign::Right => x + w - tw,
-            };
+                let mut cy = y + ((h - total_h) / 2.0).max(0.0);
+                for (line, lw, lh) in lines {
+                    let text_x = match align {
+                        TextAlign::Left => x,
+                        TextAlign::Center => x + (w - lw) / 2.0,
+                        TextAlign::Right => x + w - lw,
+                    };
 
-            let text_y = y + (h - th) / 2.0;
+                    font::draw_text_styled(
+                        pm,
+                        &line,
+                        *size,
+                        *color,
+                        text_x,
+                        cy,
+                        font,
+                        *weight,
+                        *italic,
+                        *letter_spacing,
+                    );
 
-            font::draw_text_styled(
-                pm,
-                text,
-                *size,
-                *color,
-                text_x,
-                text_y,
-                font,
-                *weight,
-                *italic,
-                *letter_spacing,
-            );
+                    cy += lh;
+                }
+            } else {
+                let (tw, th) = *measured;
+
+                let text_x = match align {
+                    TextAlign::Left => x,
+                    TextAlign::Center => x + (w - tw) / 2.0,
+                    TextAlign::Right => x + w - tw,
+                };
+
+                let text_y = y + (h - th) / 2.0;
+
+                font::draw_text_styled(
+                    pm,
+                    text,
+                    *size,
+                    *color,
+                    text_x,
+                    text_y,
+                    font,
+                    *weight,
+                    *italic,
+                    *letter_spacing,
+                );
+            }
         }
 
         Node::Svg(s) => {
-            let (sw, sh) = svg::size_for(&s.path, dim_alloc(s.width, w), dim_alloc(s.height, h));
+            let (sw, sh) = safe_svg_size(&s.path, dim_alloc(s.width, w), dim_alloc(s.height, h));
 
             draw_svg_at(pm, &s.path, sw, sh, s.color, x, y);
         }
@@ -805,7 +1208,157 @@ pub fn draw(node: &Node, pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, ctx: &
         Node::TextField(field) => {
             draw_text_field(field, pm, x, y, w, h, ctx);
         }
+
+        Node::Slider(slider) => {
+            draw_slider(slider, pm, x, y, w, h, ctx);
+        }
+
+        Node::Switch(sw) => {
+            draw_switch(sw, pm, x, y, w, h, ctx);
+        }
     }
+}
+
+// ---------- Slider ----------
+
+fn draw_slider(
+    slider: &Slider,
+    pm: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    ctx: &mut DrawCtx,
+) {
+    let sw = match slider.width {
+        Dim::Px(v) => v,
+        _ => w,
+    }
+    .max(0.0);
+
+    let sh = match slider.height {
+        Dim::Px(v) => v,
+        _ => h,
+    }
+    .max(0.0);
+
+    if sw <= 0.0 || sh <= 0.0 {
+        return;
+    }
+
+    let track_h = slider.track_height.max(2.0).min(sh);
+    let track_r = track_h * 0.5;
+    let track_y = y + (sh - track_h) * 0.5;
+
+    let ratio = slider.normalized();
+    let active_w = (sw * ratio).clamp(0.0, sw);
+
+    fill_rounded_rect(pm, x, track_y, sw, track_h, track_r, slider.track_color);
+
+    if active_w > 0.0 {
+        fill_rounded_rect(
+            pm,
+            x,
+            track_y,
+            active_w,
+            track_h,
+            track_r,
+            slider.active_color,
+        );
+    }
+
+    let thumb_r = slider.thumb_radius.max(3.0).min(sh * 0.5);
+    let thumb_cx = (x + active_w).clamp(x + thumb_r, (x + sw - thumb_r).max(x + thumb_r));
+    let thumb_cy = y + sh * 0.5;
+
+    fill_rounded_rect(
+        pm,
+        thumb_cx - thumb_r,
+        thumb_cy - thumb_r,
+        thumb_r * 2.0,
+        thumb_r * 2.0,
+        thumb_r,
+        slider.thumb_color,
+    );
+
+    ctx.sliders.push(SliderHit {
+        id: slider.id.clone(),
+        x,
+        y,
+        w: sw,
+        h: sh,
+        min: slider.min,
+        max: slider.max,
+        step: slider.step,
+        on_change: slider.on_change.clone(),
+    });
+}
+
+// ---------- Switch ----------
+
+fn draw_switch(
+    sw_node: &Switch,
+    pm: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    ctx: &mut DrawCtx,
+) {
+    let sw = match sw_node.width {
+        Dim::Px(v) => v,
+        _ => w,
+    }
+    .max(0.0);
+
+    let sh = match sw_node.height {
+        Dim::Px(v) => v,
+        _ => h,
+    }
+    .max(0.0);
+
+    if sw <= 0.0 || sh <= 0.0 {
+        return;
+    }
+
+    let track_r = sh * 0.5;
+    let bg = if sw_node.value {
+        sw_node.active_color
+    } else {
+        sw_node.inactive_color
+    };
+
+    fill_rounded_rect(pm, x, y, sw, sh, track_r, bg);
+
+    let pad = sw_node.thumb_padding.max(0.0).min(sh * 0.4);
+    let thumb_d = (sh - pad * 2.0).max(4.0);
+    let thumb_r = thumb_d * 0.5;
+    let thumb_y = y + (sh - thumb_d) * 0.5;
+    let thumb_x = if sw_node.value {
+        (x + sw - pad - thumb_d).max(x + pad)
+    } else {
+        x + pad
+    };
+
+    fill_rounded_rect(
+        pm,
+        thumb_x,
+        thumb_y,
+        thumb_d,
+        thumb_d,
+        thumb_r,
+        sw_node.thumb_color,
+    );
+
+    ctx.switches.push(SwitchHit {
+        id: sw_node.id.clone(),
+        value: sw_node.value,
+        x,
+        y,
+        w: sw,
+        h: sh,
+        on_change: sw_node.on_change.clone(),
+    });
 }
 
 // ---------- Tooltip con flecha inferior ----------
@@ -1044,6 +1597,10 @@ fn draw_svg_at(
     x: f32,
     y: f32,
 ) {
+    if w <= 0.0 || h <= 0.0 || path.as_os_str().is_empty() || !path.exists() {
+        return;
+    }
+
     let pw = w.round().max(1.0) as u32;
     let ph = h.round().max(1.0) as u32;
 
@@ -1306,6 +1863,13 @@ fn draw_container(
         fill_rounded_rect(pm, bx, by, bw, bh, c.radius, bg);
     }
 
+    if let Some(center) = c.border_center_color {
+        let edge = c.border_color.unwrap_or([255, 255, 255, 0]);
+        draw_gradient_border(pm, bx, by, bw, bh, c.radius, c.border_width, edge, center);
+    } else if let Some(solid) = c.border_color {
+        stroke_rounded_rect(pm, bx, by, bw, bh, c.radius, solid, c.border_width);
+    }
+
     let ix = bx + c.padding.left;
     let iy = by + c.padding.top;
 
@@ -1522,6 +2086,8 @@ fn draw_scroll_clipped(
 
     let start_hits = ctx.hits.len();
     let start_fields = ctx.text_fields.len();
+    let start_sliders = ctx.sliders.len();
+    let start_switches = ctx.switches.len();
 
     draw(
         child,
@@ -1563,6 +2129,36 @@ fn draw_scroll_clipped(
         field.h = (y1 - y0).max(0.0);
     }
 
+    for slider in &mut ctx.sliders[start_sliders..] {
+        slider.x += ox;
+        slider.y += oy;
+
+        let x0 = slider.x.max(vx);
+        let y0 = slider.y.max(vy);
+        let x1 = (slider.x + slider.w).min(vx + vw);
+        let y1 = (slider.y + slider.h).min(vy + vh);
+
+        slider.x = x0;
+        slider.y = y0;
+        slider.w = (x1 - x0).max(0.0);
+        slider.h = (y1 - y0).max(0.0);
+    }
+
+    for sw in &mut ctx.switches[start_switches..] {
+        sw.x += ox;
+        sw.y += oy;
+
+        let x0 = sw.x.max(vx);
+        let y0 = sw.y.max(vy);
+        let x1 = (sw.x + sw.w).min(vx + vw);
+        let y1 = (sw.y + sw.h).min(vy + vh);
+
+        sw.x = x0;
+        sw.y = y0;
+        sw.w = (x1 - x0).max(0.0);
+        sw.h = (y1 - y0).max(0.0);
+    }
+
     composite_clipped(pm, &layer, (ox, oy, lw, lh), (vx, vy, vw, vh), 0.0);
 }
 
@@ -1587,6 +2183,8 @@ fn draw_clipped(
 
     let start_hits = ctx.hits.len();
     let start_fields = ctx.text_fields.len();
+    let start_sliders = ctx.sliders.len();
+    let start_switches = ctx.switches.len();
 
     draw_children(
         c,
@@ -1624,6 +2222,36 @@ fn draw_clipped(
         field.y = y0;
         field.w = (x1 - x0).max(0.0);
         field.h = (y1 - y0).max(0.0);
+    }
+
+    for slider in &mut ctx.sliders[start_sliders..] {
+        slider.x += ox;
+        slider.y += oy;
+
+        let x0 = slider.x.max(bx);
+        let y0 = slider.y.max(by);
+        let x1 = (slider.x + slider.w).min(bx + bw);
+        let y1 = (slider.y + slider.h).min(by + bh);
+
+        slider.x = x0;
+        slider.y = y0;
+        slider.w = (x1 - x0).max(0.0);
+        slider.h = (y1 - y0).max(0.0);
+    }
+
+    for sw in &mut ctx.switches[start_switches..] {
+        sw.x += ox;
+        sw.y += oy;
+
+        let x0 = sw.x.max(bx);
+        let y0 = sw.y.max(by);
+        let x1 = (sw.x + sw.w).min(bx + bw);
+        let y1 = (sw.y + sw.h).min(by + bh);
+
+        sw.x = x0;
+        sw.y = y0;
+        sw.w = (x1 - x0).max(0.0);
+        sw.h = (y1 - y0).max(0.0);
     }
 
     composite_clipped(pm, &layer, (ox, oy, lw, lh), (bx, by, bw, bh), c.radius);
@@ -1738,7 +2366,13 @@ fn layout_linear(
                 let (dw, dh) = other.dims();
                 let main_dim = if horizontal { dw } else { dh };
 
-                let (tw, th) = measure_in(other, Some(iw), Some(ih));
+                let (child_aw, child_ah) = if horizontal {
+                    (Some(main_avail), Some(cross_avail))
+                } else {
+                    (Some(cross_avail), Some(main_avail))
+                };
+
+                let (tw, th) = measure_in(other, child_aw, child_ah);
 
                 let (main, cross) = if horizontal { (tw, th) } else { (th, tw) };
 
@@ -1953,6 +2587,71 @@ fn fill_rounded_rect(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, radius: f3
         Transform::identity(),
         None,
     );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_gradient_border(
+    pm: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    thickness: f32,
+    edge: [u8; 4],
+    center: [u8; 4],
+) {
+    if w <= 0.0 || h <= 0.0 || thickness <= 0.0 {
+        return;
+    }
+
+    let r = radius.min(w * 0.5).min(h * 0.5).max(0.0);
+    let inset = thickness * 0.5;
+    let sw = (w - thickness).max(1.0);
+    let sh = (h - thickness).max(1.0);
+    let sr = (r - inset).max(0.0);
+
+    let stops = vec![
+        GradientStop::new(
+            0.0,
+            tiny_skia::Color::from_rgba8(edge[0], edge[1], edge[2], edge[3]),
+        ),
+        GradientStop::new(
+            0.5,
+            tiny_skia::Color::from_rgba8(center[0], center[1], center[2], center[3]),
+        ),
+        GradientStop::new(
+            1.0,
+            tiny_skia::Color::from_rgba8(edge[0], edge[1], edge[2], edge[3]),
+        ),
+    ];
+
+    let Some(shader) = LinearGradient::new(
+        (x, y).into(),
+        (x + w, y).into(),
+        stops,
+        SpreadMode::Pad,
+        Transform::identity(),
+    ) else {
+        return;
+    };
+
+    let mut paint = Paint::default();
+    paint.shader = shader;
+    paint.anti_alias = true;
+
+    let mut stroke = Stroke::default();
+    stroke.width = thickness;
+
+    let path = if sr > 0.0 {
+        rounded_rect(x + inset, y + inset, sw, sh, sr)
+    } else if let Some(rect) = Rect::from_xywh(x + inset, y + inset, sw, sh) {
+        PathBuilder::from_rect(rect)
+    } else {
+        return;
+    };
+
+    pm.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
 }
 
 #[allow(clippy::too_many_arguments)]
