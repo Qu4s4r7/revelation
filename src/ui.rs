@@ -1023,7 +1023,10 @@ pub fn measure_in(node: &Node, aw: Option<f32>, ah: Option<f32>) -> (f32, f32) {
 
         Node::Slider(slider) => {
             let natural_h = slider.height_or_default();
-            (resolve(slider.width, aw, 160.0), resolve(slider.height, ah, natural_h))
+            (
+                resolve(slider.width, aw, 160.0),
+                resolve(slider.height, ah, natural_h),
+            )
         }
 
         Node::Switch(sw) => (

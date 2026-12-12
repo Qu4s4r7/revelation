@@ -118,6 +118,7 @@ pub fn measure_styled(
 }
 
 /// Dibuja un texto con fuente, peso, cursiva y espaciado personalizados.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_text_styled(
     pm: &mut Pixmap,
     text: &str,
