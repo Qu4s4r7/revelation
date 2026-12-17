@@ -14,9 +14,11 @@ use crate::ui::{
 use crate::services::applications::{Application, ApplicationsService};
 use crate::services::battery::{BatteryService, BatterySnapshot};
 use crate::services::bluetooth::{BluetoothDevice, BluetoothService, BluetoothSnapshot};
+use crate::services::brightness::{BrightnessService, BrightnessSnapshot};
 use crate::services::datetime::{TimeService, TimeSnapshot};
 use crate::services::network::{NetworkService, NetworkSnapshot};
 use crate::services::notifications::{Notification, NotificationsService, NotificationsSnapshot};
+use crate::services::volume::{VolumeService, VolumeSnapshot};
 use crate::wayland::hyprland::HyprlandSnapshot;
 use crate::{assets, config, font};
 
@@ -134,6 +136,8 @@ pub struct Runtime {
     battery: BatteryService,
     network: NetworkService,
     bluetooth: BluetoothService,
+    brightness: BrightnessService,
+    volume: VolumeService,
     datetime: TimeService,
     notifications: NotificationsService,
     applications: Rc<RefCell<ApplicationsService>>,
@@ -212,10 +216,13 @@ fn resolve_system_icon_fallback(name: &str) -> PathBuf {
 }
 
 impl Runtime {
+    #[allow(clippy::too_many_arguments)]
     pub fn load(
         battery: &BatteryService,
         network: &NetworkService,
         bluetooth: &BluetoothService,
+        brightness: &BrightnessService,
+        volume: &VolumeService,
         datetime: &TimeService,
         notifications: &NotificationsService,
     ) -> Self {
@@ -223,6 +230,8 @@ impl Runtime {
             battery,
             network,
             bluetooth,
+            brightness,
+            volume,
             datetime,
             notifications,
             Rc::new(RefCell::new(HashMap::new())),
@@ -234,6 +243,8 @@ impl Runtime {
         battery: &BatteryService,
         network: &NetworkService,
         bluetooth: &BluetoothService,
+        brightness: &BrightnessService,
+        volume: &VolumeService,
         datetime: &TimeService,
         notifications: &NotificationsService,
         text_fields: Rc<RefCell<HashMap<String, String>>>,
@@ -242,6 +253,8 @@ impl Runtime {
             battery,
             network,
             bluetooth,
+            brightness,
+            volume,
             datetime,
             notifications,
             text_fields,
@@ -254,6 +267,8 @@ impl Runtime {
         battery: &BatteryService,
         network: &NetworkService,
         bluetooth: &BluetoothService,
+        brightness: &BrightnessService,
+        volume: &VolumeService,
         datetime: &TimeService,
         notifications: &NotificationsService,
         text_fields: Rc<RefCell<HashMap<String, String>>>,
@@ -282,6 +297,8 @@ impl Runtime {
             battery.clone(),
             network.clone(),
             bluetooth.clone(),
+            brightness.clone(),
+            volume.clone(),
             datetime.clone(),
             notifications.clone(),
             applications.clone(),
@@ -299,6 +316,8 @@ impl Runtime {
                 battery: battery.clone(),
                 network: network.clone(),
                 bluetooth: bluetooth.clone(),
+                brightness: brightness.clone(),
+                volume: volume.clone(),
                 datetime: datetime.clone(),
                 notifications: notifications.clone(),
                 applications,
@@ -324,6 +343,8 @@ impl Runtime {
                     battery: battery.clone(),
                     network: network.clone(),
                     bluetooth: bluetooth.clone(),
+                    brightness: brightness.clone(),
+                    volume: volume.clone(),
                     datetime: datetime.clone(),
                     notifications: notifications.clone(),
                     applications,
@@ -392,6 +413,8 @@ impl Runtime {
         battery: BatteryService,
         network: NetworkService,
         bluetooth: BluetoothService,
+        brightness: BrightnessService,
+        volume: VolumeService,
         datetime: TimeService,
         notifications: NotificationsService,
         applications: Rc<RefCell<ApplicationsService>>,
@@ -417,6 +440,8 @@ impl Runtime {
         register_battery(lua, battery)?;
         register_network(lua, network)?;
         register_bluetooth(lua, bluetooth)?;
+        register_brightness(lua, brightness)?;
+        register_volume(lua, volume)?;
         register_datetime(lua, datetime)?;
         register_notifications(lua, notifications)?;
         register_applications(lua, applications)?;
@@ -585,6 +610,26 @@ impl Runtime {
         }
     }
 
+    fn sync_brightness(&self) {
+        if let Ok(api) = self._lua.globals().get::<Table>("Brightness") {
+            let snapshot = self.brightness.snapshot();
+
+            if let Err(error) = update_brightness_table(&self._lua, &api, &snapshot) {
+                eprintln!("[revelation:brightness] {error}");
+            }
+        }
+    }
+
+    fn sync_volume(&self) {
+        if let Ok(api) = self._lua.globals().get::<Table>("Volume") {
+            let snapshot = self.volume.snapshot();
+
+            if let Err(error) = update_volume_table(&self._lua, &api, &snapshot) {
+                eprintln!("[revelation:volume] {error}");
+            }
+        }
+    }
+
     fn sync_time(&self) {
         if let Ok(api) = self._lua.globals().get::<Table>("Time") {
             let snapshot = self.datetime.snapshot();
@@ -609,6 +654,8 @@ impl Runtime {
         self.sync_battery();
         self.sync_network();
         self.sync_bluetooth();
+        self.sync_brightness();
+        self.sync_volume();
         self.sync_time();
         self.sync_notifications();
 
@@ -768,6 +815,172 @@ fn sync_scroll_offsets(node: &mut Node, offsets: &Rc<RefCell<HashMap<String, f32
 
         _ => {}
     }
+}
+
+// ---------- API Brillo ----------
+
+fn register_brightness(lua: &Lua, service: BrightnessService) -> mlua::Result<()> {
+    let api = lua.create_table()?;
+
+    update_brightness_table(lua, &api, &service.snapshot())?;
+
+    {
+        let service = service.clone();
+        let api_table = api.clone();
+
+        let update = lua.create_function(move |lua, ()| {
+            let snapshot = service.snapshot();
+            update_brightness_table(lua, &api_table, &snapshot)?;
+            Ok(true)
+        })?;
+
+        api.set("update", update)?;
+    }
+
+    {
+        let service = service.clone();
+        let api_table = api.clone();
+
+        let refresh = lua.create_function(move |lua, ()| {
+            service.refresh().map_err(mlua::Error::runtime)?;
+            let snapshot = service.snapshot();
+            update_brightness_table(lua, &api_table, &snapshot)?;
+            Ok(true)
+        })?;
+
+        api.set("refresh", refresh)?;
+    }
+
+    {
+        let service = service.clone();
+        let api_table = api.clone();
+
+        let set_pct = lua.create_function(move |lua, percentage: f64| {
+            service
+                .set_percentage(percentage)
+                .map_err(mlua::Error::runtime)?;
+            let snapshot = service.snapshot();
+            update_brightness_table(lua, &api_table, &snapshot)?;
+            Ok(true)
+        })?;
+
+        api.set("set", set_pct.clone())?;
+        api.set("setPercentage", set_pct)?;
+    }
+
+    lua.globals().set("Brightness", api)?;
+
+    Ok(())
+}
+
+fn update_brightness_table(
+    _lua: &Lua,
+    table: &Table,
+    snapshot: &BrightnessSnapshot,
+) -> mlua::Result<()> {
+    table.set("available", snapshot.available)?;
+    table.set("percentage", snapshot.percentage)?;
+    table.set("value", snapshot.percentage)?;
+    table.set("brightness", snapshot.current)?;
+    table.set("current", snapshot.current)?;
+    table.set("maxBrightness", snapshot.max)?;
+    table.set("max", snapshot.max)?;
+    table.set("device", snapshot.device.as_str())?;
+    table.set("lastError", snapshot.last_error.as_str())?;
+    Ok(())
+}
+
+// ---------- API Volumen ----------
+
+fn register_volume(lua: &Lua, service: VolumeService) -> mlua::Result<()> {
+    let api = lua.create_table()?;
+
+    update_volume_table(lua, &api, &service.snapshot())?;
+
+    {
+        let service = service.clone();
+        let api_table = api.clone();
+
+        let update = lua.create_function(move |lua, ()| {
+            let snapshot = service.snapshot();
+            update_volume_table(lua, &api_table, &snapshot)?;
+            Ok(true)
+        })?;
+
+        api.set("update", update)?;
+    }
+
+    {
+        let service = service.clone();
+        let api_table = api.clone();
+
+        let refresh = lua.create_function(move |lua, ()| {
+            service.refresh().map_err(mlua::Error::runtime)?;
+            let snapshot = service.snapshot();
+            update_volume_table(lua, &api_table, &snapshot)?;
+            Ok(true)
+        })?;
+
+        api.set("refresh", refresh)?;
+    }
+
+    {
+        let service = service.clone();
+        let api_table = api.clone();
+
+        let set_vol = lua.create_function(move |lua, percentage: f64| {
+            service
+                .set_percentage(percentage)
+                .map_err(mlua::Error::runtime)?;
+            let snapshot = service.snapshot();
+            update_volume_table(lua, &api_table, &snapshot)?;
+            Ok(true)
+        })?;
+
+        api.set("set", set_vol.clone())?;
+        api.set("setPercentage", set_vol)?;
+    }
+
+    {
+        let service = service.clone();
+        let api_table = api.clone();
+
+        let set_muted = lua.create_function(move |lua, muted: bool| {
+            service.set_muted(muted).map_err(mlua::Error::runtime)?;
+            let snapshot = service.snapshot();
+            update_volume_table(lua, &api_table, &snapshot)?;
+            Ok(true)
+        })?;
+
+        api.set("setMuted", set_muted)?;
+    }
+
+    {
+        let service = service.clone();
+        let api_table = api.clone();
+
+        let toggle_mute = lua.create_function(move |lua, ()| {
+            service.toggle_mute().map_err(mlua::Error::runtime)?;
+            let snapshot = service.snapshot();
+            update_volume_table(lua, &api_table, &snapshot)?;
+            Ok(true)
+        })?;
+
+        api.set("toggleMute", toggle_mute)?;
+    }
+
+    lua.globals().set("Volume", api)?;
+
+    Ok(())
+}
+
+fn update_volume_table(_lua: &Lua, table: &Table, snapshot: &VolumeSnapshot) -> mlua::Result<()> {
+    table.set("available", snapshot.available)?;
+    table.set("percentage", snapshot.percentage)?;
+    table.set("volume", snapshot.percentage)?;
+    table.set("muted", snapshot.muted)?;
+    table.set("deviceName", snapshot.device_name.as_str())?;
+    Ok(())
 }
 
 // ---------- API Notificaciones ----------

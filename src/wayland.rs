@@ -39,9 +39,11 @@ use crate::config;
 use crate::runtime::{MenuRequest, PopupCfg, Runtime, WindowCfg, WindowRequest, WindowSpec};
 use crate::services::battery::BatteryService;
 use crate::services::bluetooth::BluetoothService;
+use crate::services::brightness::BrightnessService;
 use crate::services::datetime::TimeService;
 use crate::services::network::NetworkService;
 use crate::services::notifications::NotificationsService;
+use crate::services::volume::VolumeService;
 use crate::ui::{self, DrawCtx, Hit, SliderHit, SwitchHit};
 
 const BTN_LEFT: u32 = 0x110;
@@ -397,13 +399,17 @@ struct App {
     battery: BatteryService,
     network: NetworkService,
     bluetooth: BluetoothService,
+    brightness: BrightnessService,
+    volume: VolumeService,
     datetime: TimeService,
     notifications: NotificationsService,
 
     reload: Arc<AtomicBool>,
     hyprland_dirty: Arc<AtomicBool>,
+    brightness_dirty: Arc<AtomicBool>,
     network_dirty: Arc<AtomicBool>,
     bluetooth_dirty: Arc<AtomicBool>,
+    volume_dirty: Arc<AtomicBool>,
     notifications_dirty: Arc<AtomicBool>,
     key_repeat: Arc<KeyRepeatState>,
 
@@ -1001,11 +1007,20 @@ pub fn run() {
     let battery = BatteryService::start();
     let network = NetworkService::start();
     let bluetooth = BluetoothService::start();
+    let brightness = BrightnessService::start();
+    let volume = VolumeService::start();
     let datetime = TimeService::start();
     let notifications = NotificationsService::start();
 
-    let runtime = Runtime::load(&battery, &network, &bluetooth, &datetime, &notifications);
-
+    let runtime = Runtime::load(
+        &battery,
+        &network,
+        &bluetooth,
+        &brightness,
+        &volume,
+        &datetime,
+        &notifications,
+    );
     let windows: Vec<WindowEntry> = runtime
         .windows()
         .iter()
@@ -1022,8 +1037,10 @@ pub fn run() {
 
     let reload = Arc::new(AtomicBool::new(false));
     let hyprland_dirty = Arc::new(AtomicBool::new(false));
+    let brightness_dirty = Arc::new(AtomicBool::new(false));
     let network_dirty = Arc::new(AtomicBool::new(false));
     let bluetooth_dirty = Arc::new(AtomicBool::new(false));
+    let volume_dirty = Arc::new(AtomicBool::new(false));
     let notifications_dirty = Arc::new(AtomicBool::new(false));
     let repeat_pending = Arc::new(AtomicBool::new(false));
     let key_repeat = Arc::new(KeyRepeatState::new(repeat_pending.clone()));
@@ -1044,12 +1061,16 @@ pub fn run() {
         battery,
         network,
         bluetooth,
+        brightness,
+        volume,
         datetime,
         notifications,
         reload: reload.clone(),
         hyprland_dirty: hyprland_dirty.clone(),
+        brightness_dirty: brightness_dirty.clone(),
         network_dirty: network_dirty.clone(),
         bluetooth_dirty: bluetooth_dirty.clone(),
+        volume_dirty: volume_dirty.clone(),
         notifications_dirty: notifications_dirty.clone(),
         key_repeat: key_repeat.clone(),
         pointer: None,
@@ -1079,6 +1100,16 @@ pub fn run() {
         }
     });
 
+    let conn_brightness = conn.clone();
+    let qh_brightness = qh.clone();
+    let brightness_dirty_listener = brightness_dirty.clone();
+
+    app.brightness.set_on_change(move || {
+        if !brightness_dirty_listener.swap(true, Ordering::SeqCst) {
+            wake_wayland(&conn_brightness, &qh_brightness);
+        }
+    });
+
     let conn_network = conn.clone();
     let qh_network = qh.clone();
     let network_dirty_listener = network_dirty.clone();
@@ -1096,6 +1127,16 @@ pub fn run() {
     app.bluetooth.set_on_change(move || {
         if !bluetooth_dirty_listener.swap(true, Ordering::SeqCst) {
             wake_wayland(&conn_bluetooth, &qh_bluetooth);
+        }
+    });
+
+    let conn_volume = conn.clone();
+    let qh_volume = qh.clone();
+    let volume_dirty_listener = volume_dirty.clone();
+
+    app.volume.set_on_change(move || {
+        if !volume_dirty_listener.swap(true, Ordering::SeqCst) {
+            wake_wayland(&conn_volume, &qh_volume);
         }
     });
 
@@ -1432,8 +1473,10 @@ impl App {
         self.process_window_requests();
 
         let hyprland_changed = self.hyprland_dirty.swap(false, Ordering::SeqCst);
+        let brightness_changed = self.brightness_dirty.swap(false, Ordering::SeqCst);
         let network_changed = self.network_dirty.swap(false, Ordering::SeqCst);
         let bluetooth_changed = self.bluetooth_dirty.swap(false, Ordering::SeqCst);
+        let volume_changed = self.volume_dirty.swap(false, Ordering::SeqCst);
         let notifications_changed = self.notifications_dirty.swap(false, Ordering::SeqCst);
 
         if self.reload.swap(false, Ordering::SeqCst) {
@@ -1453,6 +1496,8 @@ impl App {
                 &self.battery,
                 &self.network,
                 &self.bluetooth,
+                &self.brightness,
+                &self.volume,
                 &self.datetime,
                 &self.notifications,
                 text_fields,
@@ -1479,6 +1524,16 @@ impl App {
             self.refresh_popup();
         }
 
+        if brightness_changed {
+            for index in 0..self.windows.len() {
+                if self.windows[index].cfg.live {
+                    self.draw_window(index);
+                }
+            }
+
+            self.refresh_popup();
+        }
+
         if network_changed {
             for index in 0..self.windows.len() {
                 if self.windows[index].cfg.live {
@@ -1490,6 +1545,16 @@ impl App {
         }
 
         if bluetooth_changed {
+            for index in 0..self.windows.len() {
+                if self.windows[index].cfg.live {
+                    self.draw_window(index);
+                }
+            }
+
+            self.refresh_popup();
+        }
+
+        if volume_changed {
             for index in 0..self.windows.len() {
                 if self.windows[index].cfg.live {
                     self.draw_window(index);
