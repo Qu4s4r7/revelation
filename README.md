@@ -20,4 +20,4 @@ cargo run --release
 
 ## License
 
-Licensed under the GNU GPL 3 (or update to match your `LICENSE` file).
+Licensed under the MIT License. See the `LICENSE` file for details.
