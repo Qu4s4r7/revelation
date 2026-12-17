@@ -15,8 +15,8 @@ cargo run --release
 
 ## Contributing / Development
 
-- `HACKING.md` — Development instructions and code conventions.
-- `BUILD.md` — Build, packaging, and runtime requirements.
+- [HACKING.md](HACKING.md) — Development instructions and code conventions.
+- [BUILD.md](BUILD.md) — Build, packaging, and runtime requirements.
 
 ## License
 
