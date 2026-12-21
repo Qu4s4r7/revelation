@@ -1288,6 +1288,13 @@ enum Target {
 }
 
 impl App {
+    fn destroy_window_entry(entry: WindowEntry) {
+        let layer = entry.win.layer;
+        let surface = layer.wl_surface().clone();
+        drop(layer);
+        surface.destroy();
+    }
+
     fn ensure_windows_for_output(&mut self, output: &wl_output::WlOutput) {
         let out_id = output.id();
         let out_name = output_name_of(&self.output_state, output);
@@ -1310,8 +1317,16 @@ impl App {
             .map(|spec| (spec.name.clone(), spec.cfg.clone()))
             .collect();
 
-        // Si había instancias sin output (arranque sin outputs), reemplazarlas por instancias por output.
-        self.windows.retain(|entry| entry.output_id.is_some());
+        // Si había instancias sin output (arranque sin outputs), destruirlas antes de reemplazarlas.
+        let mut kept = Vec::with_capacity(self.windows.len());
+        for entry in self.windows.drain(..) {
+            if entry.output_id.is_some() {
+                kept.push(entry);
+            } else {
+                Self::destroy_window_entry(entry);
+            }
+        }
+        self.windows = kept;
 
         for (name, cfg) in specs {
             let entry = create_window(
@@ -1511,6 +1526,7 @@ impl App {
             {
                 self.keyboard_focus = None;
             }
+            Self::destroy_window_entry(entry);
         }
 
         self.key_repeat.stop();
@@ -1550,9 +1566,18 @@ impl App {
             };
 
             if outputs.is_empty() {
-                let entry = match old.iter().position(|e| e.name == spec.name && e.cfg == spec.cfg) {
+                let entry = match old
+                    .iter()
+                    .position(|e| e.name == spec.name && e.output_id.is_none())
+                {
                     Some(index) => {
                         let mut e = old.remove(index);
+                        e.cfg = spec.cfg.clone();
+                        e.win.content_height = spec.cfg.height;
+                        e.win.layer.set_anchor(anchor_from(&spec.cfg.anchor));
+                        e.win.layer.set_size(spec.cfg.width, spec.cfg.height);
+                        e.win.layer.set_exclusive_zone(exclusive_zone(&spec.cfg));
+                        e.win.layer.commit();
                         e.win.reset_pointer();
                         e.node = None;
                         e.node_cached = false;
@@ -1576,14 +1601,20 @@ impl App {
                         continue;
                     }
 
-                    let existing = old.iter().position(|e| {
-                        e.name == spec.name && e.output_id.as_ref() == Some(&out_id) && e.cfg == spec.cfg
-                    });
+                    let existing = old
+                        .iter()
+                        .position(|e| e.name == spec.name && e.output_id.as_ref() == Some(&out_id));
 
                     let entry = match existing {
                         Some(index) => {
                             let mut e = old.remove(index);
                             e.output_name = out_name;
+                            e.cfg = spec.cfg.clone();
+                            e.win.content_height = spec.cfg.height;
+                            e.win.layer.set_anchor(anchor_from(&spec.cfg.anchor));
+                            e.win.layer.set_size(spec.cfg.width, spec.cfg.height);
+                            e.win.layer.set_exclusive_zone(exclusive_zone(&spec.cfg));
+                            e.win.layer.commit();
                             e.win.reset_pointer();
                             e.node = None;
                             e.node_cached = false;
@@ -1603,6 +1634,10 @@ impl App {
             }
 
             self.runtime.set_window_open(&spec.name, true);
+        }
+
+        for entry in old {
+            Self::destroy_window_entry(entry);
         }
 
         for spec in self.runtime.windows() {
@@ -1641,11 +1676,13 @@ impl App {
             self.key_repeat.stop();
             self.close_popup();
 
-            let open_windows: Vec<String> = self
+            let mut open_windows: Vec<String> = self
                 .windows
                 .iter()
                 .map(|entry| entry.name.clone())
                 .collect();
+            open_windows.sort();
+            open_windows.dedup();
 
             let text_fields = self.runtime.shared_text_field_state();
             let scroll_offsets = self.runtime.shared_scroll_state();
@@ -2597,15 +2634,17 @@ impl OutputHandler for App {
     fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, output: wl_output::WlOutput) {
         let out_id = output.id();
         let mut removed_names: Vec<String> = Vec::new();
+        let mut kept = Vec::with_capacity(self.windows.len());
 
-        self.windows.retain(|entry| {
+        for entry in self.windows.drain(..) {
             if entry.output_id.as_ref() == Some(&out_id) {
                 removed_names.push(entry.name.clone());
-                false
+                Self::destroy_window_entry(entry);
             } else {
-                true
+                kept.push(entry);
             }
-        });
+        }
+        self.windows = kept;
 
         for name in removed_names {
             let still_open = self.windows.iter().any(|e| e.name == name);
