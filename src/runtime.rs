@@ -1,3 +1,5 @@
+
+
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -28,6 +30,7 @@ use crate::{assets, config, font};
 pub struct WindowCfg {
     pub layer: String,
     pub anchor: String,
+    pub output: Option<String>,
     pub width: u32,
     pub height: u32,
     pub exclusive_width: Option<u32>,
@@ -42,6 +45,7 @@ impl Default for WindowCfg {
         Self {
             layer: "top".into(),
             anchor: "top".into(),
+            output: None,
             width: 0,
             height: 48,
             exclusive_width: None,
@@ -2194,6 +2198,10 @@ fn parse_window(w: Option<&Table>, name: &str) -> mlua::Result<WindowCfg> {
 
         if let Some(v) = w.get::<Option<String>>("anchor")? {
             window.anchor = v;
+        }
+
+        if let Some(v) = opt_str(w, "output")?.or(opt_str(w, "monitor")?) {
+            window.output = Some(v);
         }
 
         if let Some(v) = w.get::<Option<u32>>("width")? {

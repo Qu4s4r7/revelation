@@ -12,7 +12,8 @@ use smithay_client_toolkit::{
     delegate_registry, delegate_seat, delegate_shm,
     output::{OutputHandler, OutputState},
     reexports::client::{
-        Connection, Dispatch, QueueHandle,
+        Connection, Dispatch, Proxy, QueueHandle,
+        backend::ObjectId,
         globals::registry_queue_init,
         protocol::{wl_callback, wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
     },
@@ -36,7 +37,7 @@ use smithay_client_toolkit::{
 use tiny_skia::Pixmap;
 
 use crate::config;
-use crate::runtime::{MenuRequest, PopupCfg, Runtime, WindowCfg, WindowRequest, WindowSpec};
+use crate::runtime::{MenuRequest, PopupCfg, Runtime, WindowCfg, WindowRequest};
 use crate::services::battery::BatteryService;
 use crate::services::bluetooth::BluetoothService;
 use crate::services::brightness::BrightnessService;
@@ -55,7 +56,6 @@ const DEFAULT_REPEAT_RATE_CPS: u64 = 25;
 
 type Rect4 = (f32, f32, f32, f32);
 
-/// Copia clonable de los datos relevantes de un `KeyEvent` para repetición.
 #[derive(Clone)]
 struct RepeatableKey {
     raw_code: u32,
@@ -84,7 +84,6 @@ impl RepeatableKey {
     }
 }
 
-/// Estado compartido para repetir teclas mantenidas pulsadas.
 struct KeyRepeatState {
     token: Arc<AtomicU64>,
     active_key: Arc<Mutex<Option<RepeatableKey>>>,
@@ -139,10 +138,7 @@ impl KeyRepeatState {
                     break;
                 }
 
-                let has_key = active_key
-                    .lock()
-                    .map(|g| g.is_some())
-                    .unwrap_or(false);
+                let has_key = active_key.lock().map(|g| g.is_some()).unwrap_or(false);
                 if !has_key {
                     break;
                 }
@@ -188,7 +184,6 @@ impl KeyRepeatState {
     }
 }
 
-/// Resultado del dibujo de una superficie.
 struct PaintResult {
     hits: Vec<Hit>,
     text_fields: Vec<ui::TextFieldHit>,
@@ -209,7 +204,6 @@ impl PaintResult {
     }
 }
 
-/// Resultado de procesar un evento del puntero.
 struct PointerOutcome {
     dirty: bool,
     click: Option<usize>,
@@ -232,7 +226,6 @@ impl PointerOutcome {
     }
 }
 
-/// Una ventana dibujada con el árbol de componentes.
 struct Win {
     layer: LayerSurface,
     width: u32,
@@ -360,16 +353,16 @@ impl Win {
     }
 }
 
-/// Una ventana normal de revelation.
 struct WindowEntry {
     name: String,
+    output_id: Option<ObjectId>,
+    output_name: Option<String>,
     cfg: WindowCfg,
     win: Win,
     node: Option<ui::Node>,
     node_cached: bool,
 }
 
-/// Un menú desplegable abierto.
 struct Popup {
     name: String,
     cfg: PopupCfg,
@@ -457,33 +450,53 @@ fn set_empty_input_region(compositor: &CompositorState, surface: &wl_surface::Wl
     }
 }
 
+fn output_name_of(output_state: &OutputState, output: &wl_output::WlOutput) -> Option<String> {
+    output_state
+        .info(output)
+        .and_then(|info| info.name.clone())
+}
+
+fn matches_output_cfg(cfg: &WindowCfg, output_name: Option<&str>) -> bool {
+    match cfg.output.as_deref() {
+        None | Some("") | Some("*") | Some("all") => true,
+        Some(target) => output_name.is_some_and(|name| name == target),
+    }
+}
+
 fn create_window(
     compositor: &CompositorState,
     layer_shell: &LayerShell,
     qh: &QueueHandle<App>,
-    spec: &WindowSpec,
+    name: &str,
+    cfg: &WindowCfg,
+    output: Option<(&wl_output::WlOutput, Option<String>)>,
 ) -> WindowEntry {
     let surface = compositor.create_surface(qh);
 
-    if !spec.cfg.interactive {
+    if !cfg.interactive {
         set_empty_input_region(compositor, &surface);
     }
+
+    let (wl_out, output_id, output_name) = match output {
+        Some((out, out_name)) => (Some(out), Some(out.id()), out_name),
+        None => (None, None, None),
+    };
 
     let layer = layer_shell.create_layer_surface(
         qh,
         surface,
-        layer_from(&spec.cfg.layer),
-        Some(format!("revelation:{}", spec.name)),
-        None,
+        layer_from(&cfg.layer),
+        Some(format!("revelation:{name}")),
+        wl_out,
     );
 
-    layer.set_anchor(anchor_from(&spec.cfg.anchor));
-    let content_height = spec.cfg.height;
+    layer.set_anchor(anchor_from(&cfg.anchor));
+    let content_height = cfg.height;
 
-    layer.set_size(spec.cfg.width, content_height);
-    layer.set_exclusive_zone(exclusive_zone(&spec.cfg));
+    layer.set_size(cfg.width, content_height);
+    layer.set_exclusive_zone(exclusive_zone(cfg));
 
-    layer.set_keyboard_interactivity(if spec.cfg.interactive {
+    layer.set_keyboard_interactivity(if cfg.interactive {
         KeyboardInteractivity::OnDemand
     } else {
         KeyboardInteractivity::None
@@ -492,8 +505,10 @@ fn create_window(
     layer.commit();
 
     WindowEntry {
-        name: spec.name.clone(),
-        cfg: spec.cfg.clone(),
+        name: name.to_string(),
+        output_id,
+        output_name,
+        cfg: cfg.clone(),
         win: Win::new(layer, 0, 0, content_height),
         node: None,
         node_cached: false,
@@ -1021,12 +1036,40 @@ pub fn run() {
         &datetime,
         &notifications,
     );
-    let windows: Vec<WindowEntry> = runtime
-        .windows()
-        .iter()
-        .filter(|spec| spec.name != "notificationsPopup" && spec.name != "launcher")
-        .map(|spec| create_window(&compositor, &layer_shell, &qh, spec))
-        .collect();
+
+    let output_state = OutputState::new(&globals, &qh);
+    let mut windows = Vec::new();
+
+    let outputs: Vec<wl_output::WlOutput> = output_state.outputs().collect();
+    for spec in runtime.windows() {
+        if spec.name == "notificationsPopup" || spec.name == "launcher" {
+            continue;
+        }
+        if outputs.is_empty() {
+            windows.push(create_window(
+                &compositor,
+                &layer_shell,
+                &qh,
+                &spec.name,
+                &spec.cfg,
+                None,
+            ));
+        } else {
+            for out in &outputs {
+                let name = output_name_of(&output_state, out);
+                if matches_output_cfg(&spec.cfg, name.as_deref()) {
+                    windows.push(create_window(
+                        &compositor,
+                        &layer_shell,
+                        &qh,
+                        &spec.name,
+                        &spec.cfg,
+                        Some((out, name)),
+                    ));
+                }
+            }
+        }
+    }
 
     for spec in runtime.windows() {
         let is_open = windows.iter().any(|entry| entry.name == spec.name);
@@ -1048,7 +1091,7 @@ pub fn run() {
     let mut app = App {
         registry_state: RegistryState::new(&globals),
         seat_state: SeatState::new(&globals, &qh),
-        output_state: OutputState::new(&globals, &qh),
+        output_state,
         shm,
         pool,
         compositor,
@@ -1245,6 +1288,45 @@ enum Target {
 }
 
 impl App {
+    fn ensure_windows_for_output(&mut self, output: &wl_output::WlOutput) {
+        let out_id = output.id();
+        let out_name = output_name_of(&self.output_state, output);
+
+        let specs: Vec<(String, WindowCfg)> = self
+            .runtime
+            .windows()
+            .iter()
+            .filter(|spec| spec.name != "notificationsPopup" && spec.name != "launcher")
+            .filter(|spec| matches_output_cfg(&spec.cfg, out_name.as_deref()))
+            .filter(|spec| {
+                self.windows
+                    .iter()
+                    .any(|entry| entry.name == spec.name && entry.output_id.is_none())
+                    || !self
+                        .windows
+                        .iter()
+                        .any(|entry| entry.name == spec.name && entry.output_id.as_ref() == Some(&out_id))
+            })
+            .map(|spec| (spec.name.clone(), spec.cfg.clone()))
+            .collect();
+
+        // Si había instancias sin output (arranque sin outputs), reemplazarlas por instancias por output.
+        self.windows.retain(|entry| entry.output_id.is_some());
+
+        for (name, cfg) in specs {
+            let entry = create_window(
+                &self.compositor,
+                &self.layer_shell,
+                &self.qh,
+                &name,
+                &cfg,
+                Some((output, out_name.clone())),
+            );
+            self.runtime.set_window_open(&entry.name, true);
+            self.windows.push(entry);
+        }
+    }
+
     fn draw_window(&mut self, index: usize) {
         let (
             name,
@@ -1336,7 +1418,7 @@ impl App {
     }
 
     fn invalidate_dock(&mut self) {
-        if let Some(entry) = self.windows.iter_mut().find(|entry| entry.name == "dock") {
+        for entry in self.windows.iter_mut().filter(|entry| entry.name == "dock") {
             entry.node = None;
             entry.node_cached = false;
         }
@@ -1349,9 +1431,13 @@ impl App {
     }
 
     fn open_window(&mut self, name: &str) {
-        if let Some(index) = self.windows.iter().position(|entry| entry.name == name) {
+        if self.windows.iter().any(|entry| entry.name == name) {
             self.runtime.set_window_open(name, true);
-            self.draw_window(index);
+            for index in 0..self.windows.len() {
+                if self.windows[index].name == name {
+                    self.draw_window(index);
+                }
+            }
             return;
         }
 
@@ -1360,27 +1446,71 @@ impl App {
             return;
         };
 
-        let entry = create_window(&self.compositor, &self.layer_shell, &self.qh, spec);
-        let index = self.windows.len();
-        self.windows.push(entry);
+        let outputs: Vec<wl_output::WlOutput> = self.output_state.outputs().collect();
+        let mut added = Vec::new();
+
+        if outputs.is_empty() {
+            added.push(create_window(
+                &self.compositor,
+                &self.layer_shell,
+                &self.qh,
+                &spec.name,
+                &spec.cfg,
+                None,
+            ));
+        } else {
+            for out in &outputs {
+                let out_name = output_name_of(&self.output_state, out);
+                if matches_output_cfg(&spec.cfg, out_name.as_deref()) {
+                    added.push(create_window(
+                        &self.compositor,
+                        &self.layer_shell,
+                        &self.qh,
+                        &spec.name,
+                        &spec.cfg,
+                        Some((out, out_name)),
+                    ));
+                }
+            }
+        }
+
+        for entry in added {
+            let index = self.windows.len();
+            self.windows.push(entry);
+            self.draw_window(index);
+        }
         self.runtime.set_window_open(name, true);
-        self.draw_window(index);
     }
 
     fn close_window(&mut self, name: &str) {
-        let Some(index) = self.windows.iter().position(|entry| entry.name == name) else {
-            self.runtime.set_window_open(name, false);
-            return;
+        let removed: Vec<WindowEntry> = {
+            let mut kept = Vec::with_capacity(self.windows.len());
+            let mut out = Vec::new();
+            for entry in self.windows.drain(..) {
+                if entry.name == name {
+                    out.push(entry);
+                } else {
+                    kept.push(entry);
+                }
+            }
+            self.windows = kept;
+            out
         };
 
-        let entry = self.windows.remove(index);
-        let surface = entry.win.layer.wl_surface();
-        if self
-            .keyboard_focus
-            .as_ref()
-            .is_some_and(|focused| focused == surface)
-        {
-            self.keyboard_focus = None;
+        if removed.is_empty() {
+            self.runtime.set_window_open(name, false);
+            return;
+        }
+
+        for entry in removed {
+            let surface = entry.win.layer.wl_surface();
+            if self
+                .keyboard_focus
+                .as_ref()
+                .is_some_and(|focused| focused == surface)
+            {
+                self.keyboard_focus = None;
+            }
         }
 
         self.key_repeat.stop();
@@ -1407,6 +1537,7 @@ impl App {
 
     fn sync_windows(&mut self, open_windows: &[String]) {
         let mut old = std::mem::take(&mut self.windows);
+        let outputs: Vec<wl_output::WlOutput> = self.output_state.outputs().collect();
 
         for name in open_windows {
             let Some(spec) = self
@@ -1418,33 +1549,60 @@ impl App {
                 continue;
             };
 
-            let existing = old
-                .iter()
-                .position(|entry| entry.name == spec.name && entry.cfg == spec.cfg);
-
-            let entry = match existing {
-                Some(index) => {
-                    let mut entry = old.remove(index);
-                    entry.win.reset_pointer();
-                    entry.node = None;
-                    entry.node_cached = false;
-                    entry
-                }
-                None => {
-                    if let Some(index) = old.iter().position(|entry| entry.name == spec.name) {
-                        old.remove(index);
+            if outputs.is_empty() {
+                let entry = match old.iter().position(|e| e.name == spec.name && e.cfg == spec.cfg) {
+                    Some(index) => {
+                        let mut e = old.remove(index);
+                        e.win.reset_pointer();
+                        e.node = None;
+                        e.node_cached = false;
+                        e
+                    }
+                    None => create_window(
+                        &self.compositor,
+                        &self.layer_shell,
+                        &self.qh,
+                        &spec.name,
+                        &spec.cfg,
+                        None,
+                    ),
+                };
+                self.windows.push(entry);
+            } else {
+                for out in &outputs {
+                    let out_id = out.id();
+                    let out_name = output_name_of(&self.output_state, out);
+                    if !matches_output_cfg(&spec.cfg, out_name.as_deref()) {
+                        continue;
                     }
 
-                    create_window(&self.compositor, &self.layer_shell, &self.qh, spec)
+                    let existing = old.iter().position(|e| {
+                        e.name == spec.name && e.output_id.as_ref() == Some(&out_id) && e.cfg == spec.cfg
+                    });
+
+                    let entry = match existing {
+                        Some(index) => {
+                            let mut e = old.remove(index);
+                            e.output_name = out_name;
+                            e.win.reset_pointer();
+                            e.node = None;
+                            e.node_cached = false;
+                            e
+                        }
+                        None => create_window(
+                            &self.compositor,
+                            &self.layer_shell,
+                            &self.qh,
+                            &spec.name,
+                            &spec.cfg,
+                            Some((out, out_name)),
+                        ),
+                    };
+                    self.windows.push(entry);
                 }
-            };
+            }
 
-            self.runtime.set_window_open(&entry.name, true);
-            self.windows.push(entry);
-        }
-
-        for entry in old {
-            self.runtime.set_window_open(&entry.name, false);
+            self.runtime.set_window_open(&spec.name, true);
         }
 
         for spec in self.runtime.windows() {
@@ -1904,8 +2062,10 @@ impl App {
             self.process_window_requests();
             self.invalidate_dock();
 
-            if let Some(index) = self.windows.iter().position(|entry| entry.name == name) {
-                self.draw_window(index);
+            for index in 0..self.windows.len() {
+                if self.windows[index].name == name {
+                    self.draw_window(index);
+                }
             }
         }
 
@@ -2020,10 +2180,6 @@ impl App {
     }
 }
 
-// =============================================================
-// Layer Shell
-// =============================================================
-
 impl LayerShellHandler for App {
     fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
         let surface = layer.wl_surface();
@@ -2043,7 +2199,8 @@ impl LayerShellHandler for App {
                 self.keyboard_focus = None;
             }
 
-            self.runtime.set_window_open(&entry.name, false);
+            let still_open = self.windows.iter().any(|w| w.name == entry.name);
+            self.runtime.set_window_open(&entry.name, still_open);
 
             eprintln!(
                 "[revelation:wayland] El compositor cerró la ventana `{}`.",
@@ -2146,10 +2303,6 @@ impl LayerShellHandler for App {
     }
 }
 
-// =============================================================
-// Wayland sync callback
-// =============================================================
-
 impl Dispatch<wl_callback::WlCallback, ()> for App {
     fn event(
         state: &mut Self,
@@ -2162,10 +2315,6 @@ impl Dispatch<wl_callback::WlCallback, ()> for App {
         state.process_pending_updates();
     }
 }
-
-// =============================================================
-// Mouse
-// =============================================================
 
 impl PointerHandler for App {
     fn pointer_frame(
@@ -2316,10 +2465,6 @@ impl PointerHandler for App {
     }
 }
 
-// =============================================================
-// Teclado
-// =============================================================
-
 impl KeyboardHandler for App {
     fn enter(
         &mut self,
@@ -2388,10 +2533,6 @@ impl KeyboardHandler for App {
     }
 }
 
-// =============================================================
-// Compositor
-// =============================================================
-
 impl CompositorHandler for App {
     fn scale_factor_changed(
         &mut self,
@@ -2432,25 +2573,46 @@ impl CompositorHandler for App {
     }
 }
 
-// =============================================================
-// Outputs
-// =============================================================
-
 impl OutputHandler for App {
     fn output_state(&mut self) -> &mut OutputState {
         &mut self.output_state
     }
 
-    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, output: wl_output::WlOutput) {
+        self.ensure_windows_for_output(&output);
+    }
 
-    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, output: wl_output::WlOutput) {
+        let out_id = output.id();
+        let out_name = output_name_of(&self.output_state, &output);
 
-    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+        for entry in &mut self.windows {
+            if entry.output_id.as_ref() == Some(&out_id) {
+                entry.output_name = out_name.clone();
+            }
+        }
+        self.ensure_windows_for_output(&output);
+    }
+
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, output: wl_output::WlOutput) {
+        let out_id = output.id();
+        let mut removed_names: Vec<String> = Vec::new();
+
+        self.windows.retain(|entry| {
+            if entry.output_id.as_ref() == Some(&out_id) {
+                removed_names.push(entry.name.clone());
+                false
+            } else {
+                true
+            }
+        });
+
+        for name in removed_names {
+            let still_open = self.windows.iter().any(|e| e.name == name);
+            self.runtime.set_window_open(&name, still_open);
+        }
+    }
 }
-
-// =============================================================
-// Seats
-// =============================================================
 
 impl SeatHandler for App {
     fn seat_state(&mut self) -> &mut SeatState {
@@ -2501,19 +2663,11 @@ impl SeatHandler for App {
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
 }
 
-// =============================================================
-// Shared memory
-// =============================================================
-
 impl ShmHandler for App {
     fn shm_state(&mut self) -> &mut Shm {
         &mut self.shm
     }
 }
-
-// =============================================================
-// Registry
-// =============================================================
 
 impl ProvidesRegistryState for App {
     fn registry(&mut self) -> &mut RegistryState {
@@ -2522,10 +2676,6 @@ impl ProvidesRegistryState for App {
 
     registry_handlers![OutputState, SeatState];
 }
-
-// =============================================================
-// Delegates
-// =============================================================
 
 delegate_compositor!(App);
 delegate_output!(App);
