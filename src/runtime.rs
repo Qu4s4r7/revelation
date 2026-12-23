@@ -1,5 +1,3 @@
-
-
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -654,7 +652,13 @@ impl Runtime {
         }
     }
 
-    fn run_render(&self, kind: &str, name: &str, function: &Function) -> Node {
+    fn run_render(
+        &self,
+        kind: &str,
+        name: &str,
+        function: &Function,
+        output: Option<&str>,
+    ) -> Node {
         self.sync_battery();
         self.sync_network();
         self.sync_bluetooth();
@@ -663,8 +667,18 @@ impl Runtime {
         self.sync_time();
         self.sync_notifications();
 
+        let output_val = match output {
+            Some(out) => match self._lua.create_string(out) {
+                Ok(s) => Value::String(s),
+                Err(_) => Value::Nil,
+            },
+            None => Value::Nil,
+        };
+
+        let _ = self._lua.globals().set("Output", output_val.clone());
+
         match function
-            .call::<Table>(())
+            .call::<Table>(output_val)
             .and_then(|table| parse_node(&table))
         {
             Ok(mut node) => {
@@ -681,7 +695,7 @@ impl Runtime {
         }
     }
 
-    pub fn render_window(&self, name: &str) -> Option<Node> {
+    pub fn render_window(&self, name: &str, output: Option<&str>) -> Option<Node> {
         if let Some(msg) = &self.error {
             return Some(error_node(msg));
         }
@@ -690,13 +704,13 @@ impl Runtime {
 
         let function = spec.render_fn.as_ref()?;
 
-        Some(self.run_render("la ventana", name, function))
+        Some(self.run_render("la ventana", name, function, output))
     }
 
     pub fn render_popup(&self, name: &str) -> Option<Node> {
         let spec = self.popups.iter().find(|popup| popup.name == name)?;
 
-        Some(self.run_render("el menú", name, &spec.render_fn))
+        Some(self.run_render("el menú", name, &spec.render_fn, None))
     }
 
     pub fn popup_cfg(&self, name: &str) -> Option<PopupCfg> {

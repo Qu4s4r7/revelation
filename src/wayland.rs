@@ -1345,6 +1345,7 @@ impl App {
     fn draw_window(&mut self, index: usize) {
         let (
             name,
+            output_name,
             is_dock,
             width,
             height,
@@ -1358,6 +1359,7 @@ impl App {
             };
 
             let name = entry.name.clone();
+            let output_name = entry.output_name.clone();
             let is_dock = name == "dock";
             let (width, height) = (entry.win.width, entry.win.height);
 
@@ -1376,6 +1378,7 @@ impl App {
 
             (
                 name,
+                output_name,
                 is_dock,
                 width,
                 height,
@@ -1389,11 +1392,11 @@ impl App {
         let transient_node = if is_dock {
             None
         } else {
-            self.runtime.render_window(&name)
+            self.runtime.render_window(&name, output_name.as_deref())
         };
 
         if needs_dock_cache {
-            let node = self.runtime.render_window(&name);
+            let node = self.runtime.render_window(&name, output_name.as_deref());
             if let Some(entry) = self.windows.get_mut(index) {
                 entry.node = node;
                 entry.node_cached = true;
