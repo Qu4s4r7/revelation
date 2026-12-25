@@ -1,3 +1,4 @@
+pub mod system;
 pub mod applications;
 pub mod battery;
 pub mod brightness;

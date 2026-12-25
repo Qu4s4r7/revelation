@@ -4,12 +4,12 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, Region},
     delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_pointer,
-    delegate_registry, delegate_seat, delegate_shm,
+    delegate_registry, delegate_seat, delegate_shm, delegate_xdg_shell, delegate_xdg_window,
     output::{OutputHandler, OutputState},
     reexports::client::{
         Connection, Dispatch, Proxy, QueueHandle,
@@ -30,6 +30,10 @@ use smithay_client_toolkit::{
             Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
             LayerSurfaceConfigure,
         },
+        xdg::{
+            XdgShell,
+            window::{Window, WindowConfigure, WindowDecorations, WindowHandler},
+        },
     },
     shm::{Shm, ShmHandler, slot::SlotPool},
 };
@@ -37,13 +41,14 @@ use smithay_client_toolkit::{
 use tiny_skia::Pixmap;
 
 use crate::config;
-use crate::runtime::{MenuRequest, PopupCfg, Runtime, WindowCfg, WindowRequest};
+use crate::runtime::{MenuRequest, PopupCfg, Runtime, WindowCfg, WindowKind, WindowRequest};
 use crate::services::battery::BatteryService;
 use crate::services::bluetooth::BluetoothService;
 use crate::services::brightness::BrightnessService;
 use crate::services::datetime::TimeService;
 use crate::services::network::NetworkService;
 use crate::services::notifications::NotificationsService;
+use crate::services::system::SystemService;
 use crate::services::volume::VolumeService;
 use crate::ui::{self, DrawCtx, Hit, SliderHit, SwitchHit};
 
@@ -53,8 +58,43 @@ const DRAG_THRESHOLD: f64 = 6.0;
 const SCROLL_STEP_PX: f32 = 32.0;
 const DEFAULT_REPEAT_DELAY_MS: u64 = 450;
 const DEFAULT_REPEAT_RATE_CPS: u64 = 25;
+const SYSTEM_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
 type Rect4 = (f32, f32, f32, f32);
+
+enum ShellSurface {
+    Layer(LayerSurface),
+    Toplevel(Window),
+}
+
+impl ShellSurface {
+    fn wl_surface(&self) -> &wl_surface::WlSurface {
+        match self {
+            Self::Layer(layer) => layer.wl_surface(),
+            Self::Toplevel(win) => win.wl_surface(),
+        }
+    }
+
+    fn commit(&self) {
+        match self {
+            Self::Layer(layer) => layer.commit(),
+            Self::Toplevel(win) => win.commit(),
+        }
+    }
+
+    fn destroy(self) {
+        match self {
+            Self::Layer(layer) => {
+                let surface = layer.wl_surface().clone();
+                drop(layer);
+                surface.destroy();
+            }
+            Self::Toplevel(win) => {
+                drop(win);
+            }
+        }
+    }
+}
 
 #[derive(Clone)]
 struct RepeatableKey {
@@ -227,7 +267,7 @@ impl PointerOutcome {
 }
 
 struct Win {
-    layer: LayerSurface,
+    shell: ShellSurface,
     width: u32,
     height: u32,
     content_height: u32,
@@ -250,9 +290,9 @@ struct Win {
 }
 
 impl Win {
-    fn new(layer: LayerSurface, width: u32, height: u32, content_height: u32) -> Self {
+    fn new(shell: ShellSurface, width: u32, height: u32, content_height: u32) -> Self {
         Self {
-            layer,
+            shell,
             width,
             height,
             content_height,
@@ -380,6 +420,7 @@ struct App {
     pool: SlotPool,
 
     compositor: CompositorState,
+    xdg_shell: XdgShell,
     layer_shell: LayerShell,
     qh: QueueHandle<App>,
 
@@ -396,6 +437,8 @@ struct App {
     volume: VolumeService,
     datetime: TimeService,
     notifications: NotificationsService,
+    system: SystemService,
+    last_system_refresh: Instant,
 
     reload: Arc<AtomicBool>,
     hyprland_dirty: Arc<AtomicBool>,
@@ -465,6 +508,7 @@ fn matches_output_cfg(cfg: &WindowCfg, output_name: Option<&str>) -> bool {
 
 fn create_window(
     compositor: &CompositorState,
+    xdg_shell: &XdgShell,
     layer_shell: &LayerShell,
     qh: &QueueHandle<App>,
     name: &str,
@@ -475,6 +519,44 @@ fn create_window(
 
     if !cfg.interactive {
         set_empty_input_region(compositor, &surface);
+    }
+
+    if cfg.kind == WindowKind::Toplevel {
+        let decorations = if cfg.decorations {
+            WindowDecorations::RequestServer
+        } else {
+            WindowDecorations::RequestClient
+        };
+
+        let window = xdg_shell.create_window(surface, decorations, qh);
+        let app_id = cfg
+            .app_id
+            .clone()
+            .unwrap_or_else(|| format!("revelation-{name}"));
+        let title = cfg
+            .title
+            .clone()
+            .unwrap_or_else(|| format!("revelation: {name}"));
+
+        window.set_app_id(app_id);
+        window.set_title(title);
+
+        if cfg.width > 0 && cfg.height > 0 {
+            window.set_min_size(Some((cfg.width, cfg.height)));
+        }
+
+        window.commit();
+
+        let content_height = cfg.height.max(1);
+        return WindowEntry {
+            name: name.to_string(),
+            output_id: None,
+            output_name: None,
+            cfg: cfg.clone(),
+            win: Win::new(ShellSurface::Toplevel(window), 0, 0, content_height),
+            node: None,
+            node_cached: false,
+        };
     }
 
     let (wl_out, output_id, output_name) = match output {
@@ -509,7 +591,7 @@ fn create_window(
         output_id,
         output_name,
         cfg: cfg.clone(),
-        win: Win::new(layer, 0, 0, content_height),
+        win: Win::new(ShellSurface::Layer(layer), 0, 0, content_height),
         node: None,
         node_cached: false,
     }
@@ -530,6 +612,10 @@ fn popup_anchor(s: &str) -> Anchor {
 }
 
 fn exclusive_zone(cfg: &WindowCfg) -> i32 {
+    if cfg.kind == WindowKind::Toplevel {
+        return 0;
+    }
+
     if cfg.layer == "background" {
         return -1;
     }
@@ -696,7 +782,7 @@ fn wake_wayland(conn: &Connection, qh: &QueueHandle<App>) {
 #[allow(clippy::too_many_arguments)]
 fn paint(
     pool: &mut SlotPool,
-    layer: &LayerSurface,
+    surface: &wl_surface::WlSurface,
     node: Option<&ui::Node>,
     width: u32,
     height: u32,
@@ -706,6 +792,7 @@ fn paint(
     dragging_hit: Option<usize>,
     drag_pointer_x: Option<f32>,
     drag_target_slot: Option<usize>,
+    commit_surface: bool,
 ) -> PaintResult {
     if width == 0 || height == 0 {
         return PaintResult::empty();
@@ -756,17 +843,16 @@ fn paint(
         }
     };
 
-    for (dst, src) in canvas
-        .chunks_exact_mut(4)
-        .zip(pixmap.data().chunks_exact(4))
-    {
-        dst[0] = src[2];
-        dst[1] = src[1];
-        dst[2] = src[0];
-        dst[3] = src[3];
+    let src = pixmap.data();
+    let mut i = 0usize;
+    while i + 3 < canvas.len() && i + 3 < src.len() {
+        canvas[i] = src[i + 2];
+        canvas[i + 1] = src[i + 1];
+        canvas[i + 2] = src[i];
+        canvas[i + 3] = src[i + 3];
+        i += 4;
     }
 
-    let surface = layer.wl_surface();
     surface.damage_buffer(0, 0, width as i32, height as i32);
 
     if let Err(error) = buffer.attach_to(surface) {
@@ -780,7 +866,9 @@ fn paint(
         };
     }
 
-    layer.commit();
+    if commit_surface {
+        surface.commit();
+    }
 
     PaintResult {
         hits: ctx.hits,
@@ -1016,6 +1104,7 @@ pub fn run() {
     let qh = event_queue.handle();
 
     let compositor = CompositorState::bind(&globals, &qh).unwrap();
+    let xdg_shell = XdgShell::bind(&globals, &qh).expect("No se encontró xdg-shell");
     let layer_shell = LayerShell::bind(&globals, &qh).expect("No se encontró wlr-layer-shell");
     let shm = Shm::bind(&globals, &qh).unwrap();
 
@@ -1026,6 +1115,7 @@ pub fn run() {
     let volume = VolumeService::start();
     let datetime = TimeService::start();
     let notifications = NotificationsService::start();
+    let system = SystemService::start();
 
     let runtime = Runtime::load(
         &battery,
@@ -1035,6 +1125,7 @@ pub fn run() {
         &volume,
         &datetime,
         &notifications,
+        &system,
     );
 
     let output_state = OutputState::new(&globals, &qh);
@@ -1042,12 +1133,23 @@ pub fn run() {
 
     let outputs: Vec<wl_output::WlOutput> = output_state.outputs().collect();
     for spec in runtime.windows() {
-        if spec.name == "notificationsPopup" || spec.name == "launcher" {
+        if spec.name == "notificationsPopup" || spec.name == "launcher" || !spec.cfg.open {
             continue;
         }
-        if outputs.is_empty() {
+        if spec.cfg.kind == WindowKind::Toplevel {
             windows.push(create_window(
                 &compositor,
+                &xdg_shell,
+                &layer_shell,
+                &qh,
+                &spec.name,
+                &spec.cfg,
+                None,
+            ));
+        } else if outputs.is_empty() {
+            windows.push(create_window(
+                &compositor,
+                &xdg_shell,
                 &layer_shell,
                 &qh,
                 &spec.name,
@@ -1060,6 +1162,7 @@ pub fn run() {
                 if matches_output_cfg(&spec.cfg, name.as_deref()) {
                     windows.push(create_window(
                         &compositor,
+                        &xdg_shell,
                         &layer_shell,
                         &qh,
                         &spec.name,
@@ -1095,6 +1198,7 @@ pub fn run() {
         shm,
         pool,
         compositor,
+        xdg_shell,
         layer_shell,
         qh: qh.clone(),
         windows,
@@ -1108,6 +1212,8 @@ pub fn run() {
         volume,
         datetime,
         notifications,
+        system,
+        last_system_refresh: Instant::now(),
         reload: reload.clone(),
         hyprland_dirty: hyprland_dirty.clone(),
         brightness_dirty: brightness_dirty.clone(),
@@ -1289,10 +1395,7 @@ enum Target {
 
 impl App {
     fn destroy_window_entry(entry: WindowEntry) {
-        let layer = entry.win.layer;
-        let surface = layer.wl_surface().clone();
-        drop(layer);
-        surface.destroy();
+        entry.win.shell.destroy();
     }
 
     fn ensure_windows_for_output(&mut self, output: &wl_output::WlOutput) {
@@ -1303,7 +1406,10 @@ impl App {
             .runtime
             .windows()
             .iter()
-            .filter(|spec| spec.name != "notificationsPopup" && spec.name != "launcher")
+            .filter(|spec| spec.cfg.kind != WindowKind::Toplevel)
+            .filter(|spec| {
+                spec.cfg.open && spec.name != "notificationsPopup" && spec.name != "launcher"
+            })
             .filter(|spec| matches_output_cfg(&spec.cfg, out_name.as_deref()))
             .filter(|spec| {
                 self.windows
@@ -1317,10 +1423,9 @@ impl App {
             .map(|spec| (spec.name.clone(), spec.cfg.clone()))
             .collect();
 
-        // Si había instancias sin output (arranque sin outputs), destruirlas antes de reemplazarlas.
         let mut kept = Vec::with_capacity(self.windows.len());
         for entry in self.windows.drain(..) {
-            if entry.output_id.is_some() {
+            if entry.cfg.kind == WindowKind::Toplevel || entry.output_id.is_some() {
                 kept.push(entry);
             } else {
                 Self::destroy_window_entry(entry);
@@ -1331,6 +1436,7 @@ impl App {
         for (name, cfg) in specs {
             let entry = create_window(
                 &self.compositor,
+                &self.xdg_shell,
                 &self.layer_shell,
                 &self.qh,
                 &name,
@@ -1413,7 +1519,7 @@ impl App {
 
             paint(
                 &mut self.pool,
-                &entry.win.layer,
+                entry.win.shell.wl_surface(),
                 node,
                 width,
                 height,
@@ -1423,6 +1529,7 @@ impl App {
                 dragging_hit,
                 drag_pointer_x,
                 drag_target_slot,
+                true,
             )
         };
 
@@ -1464,12 +1571,12 @@ impl App {
             return;
         };
 
-        let outputs: Vec<wl_output::WlOutput> = self.output_state.outputs().collect();
         let mut added = Vec::new();
 
-        if outputs.is_empty() {
+        if spec.cfg.kind == WindowKind::Toplevel {
             added.push(create_window(
                 &self.compositor,
+                &self.xdg_shell,
                 &self.layer_shell,
                 &self.qh,
                 &spec.name,
@@ -1477,17 +1584,32 @@ impl App {
                 None,
             ));
         } else {
-            for out in &outputs {
-                let out_name = output_name_of(&self.output_state, out);
-                if matches_output_cfg(&spec.cfg, out_name.as_deref()) {
-                    added.push(create_window(
-                        &self.compositor,
-                        &self.layer_shell,
-                        &self.qh,
-                        &spec.name,
-                        &spec.cfg,
-                        Some((out, out_name)),
-                    ));
+            let outputs: Vec<wl_output::WlOutput> = self.output_state.outputs().collect();
+
+            if outputs.is_empty() {
+                added.push(create_window(
+                    &self.compositor,
+                    &self.xdg_shell,
+                    &self.layer_shell,
+                    &self.qh,
+                    &spec.name,
+                    &spec.cfg,
+                    None,
+                ));
+            } else {
+                for out in &outputs {
+                    let out_name = output_name_of(&self.output_state, out);
+                    if matches_output_cfg(&spec.cfg, out_name.as_deref()) {
+                        added.push(create_window(
+                            &self.compositor,
+                            &self.xdg_shell,
+                            &self.layer_shell,
+                            &self.qh,
+                            &spec.name,
+                            &spec.cfg,
+                            Some((out, out_name)),
+                        ));
+                    }
                 }
             }
         }
@@ -1521,7 +1643,7 @@ impl App {
         }
 
         for entry in removed {
-            let surface = entry.win.layer.wl_surface();
+            let surface = entry.win.shell.wl_surface();
             if self
                 .keyboard_focus
                 .as_ref()
@@ -1568,7 +1690,38 @@ impl App {
                 continue;
             };
 
-            if outputs.is_empty() {
+            if spec.cfg.kind == WindowKind::Toplevel {
+                let entry = match old.iter().position(|e| e.name == spec.name) {
+                    Some(index) => {
+                        let mut e = old.remove(index);
+                        e.cfg = spec.cfg.clone();
+                        e.win.content_height = spec.cfg.height.max(1);
+                        if let ShellSurface::Toplevel(ref win) = e.win.shell {
+                            if let Some(title) = &spec.cfg.title {
+                                win.set_title(title);
+                            }
+                            if let Some(app_id) = &spec.cfg.app_id {
+                                win.set_app_id(app_id);
+                            }
+                        }
+                        e.win.shell.commit();
+                        e.win.reset_pointer();
+                        e.node = None;
+                        e.node_cached = false;
+                        e
+                    }
+                    None => create_window(
+                        &self.compositor,
+                        &self.xdg_shell,
+                        &self.layer_shell,
+                        &self.qh,
+                        &spec.name,
+                        &spec.cfg,
+                        None,
+                    ),
+                };
+                self.windows.push(entry);
+            } else if outputs.is_empty() {
                 let entry = match old
                     .iter()
                     .position(|e| e.name == spec.name && e.output_id.is_none())
@@ -1577,10 +1730,12 @@ impl App {
                         let mut e = old.remove(index);
                         e.cfg = spec.cfg.clone();
                         e.win.content_height = spec.cfg.height;
-                        e.win.layer.set_anchor(anchor_from(&spec.cfg.anchor));
-                        e.win.layer.set_size(spec.cfg.width, spec.cfg.height);
-                        e.win.layer.set_exclusive_zone(exclusive_zone(&spec.cfg));
-                        e.win.layer.commit();
+                        if let ShellSurface::Layer(ref layer) = e.win.shell {
+                            layer.set_anchor(anchor_from(&spec.cfg.anchor));
+                            layer.set_size(spec.cfg.width, spec.cfg.height);
+                            layer.set_exclusive_zone(exclusive_zone(&spec.cfg));
+                        }
+                        e.win.shell.commit();
                         e.win.reset_pointer();
                         e.node = None;
                         e.node_cached = false;
@@ -1588,6 +1743,7 @@ impl App {
                     }
                     None => create_window(
                         &self.compositor,
+                        &self.xdg_shell,
                         &self.layer_shell,
                         &self.qh,
                         &spec.name,
@@ -1614,10 +1770,12 @@ impl App {
                             e.output_name = out_name;
                             e.cfg = spec.cfg.clone();
                             e.win.content_height = spec.cfg.height;
-                            e.win.layer.set_anchor(anchor_from(&spec.cfg.anchor));
-                            e.win.layer.set_size(spec.cfg.width, spec.cfg.height);
-                            e.win.layer.set_exclusive_zone(exclusive_zone(&spec.cfg));
-                            e.win.layer.commit();
+                            if let ShellSurface::Layer(ref layer) = e.win.shell {
+                                layer.set_anchor(anchor_from(&spec.cfg.anchor));
+                                layer.set_size(spec.cfg.width, spec.cfg.height);
+                                layer.set_exclusive_zone(exclusive_zone(&spec.cfg));
+                            }
+                            e.win.shell.commit();
                             e.win.reset_pointer();
                             e.node = None;
                             e.node_cached = false;
@@ -1625,6 +1783,7 @@ impl App {
                         }
                         None => create_window(
                             &self.compositor,
+                            &self.xdg_shell,
                             &self.layer_shell,
                             &self.qh,
                             &spec.name,
@@ -1653,7 +1812,7 @@ impl App {
             let still_exists = self
                 .windows
                 .iter()
-                .any(|entry| entry.win.layer.wl_surface() == focused);
+                .any(|entry| entry.win.shell.wl_surface() == focused);
 
             if !still_exists {
                 self.keyboard_focus = None;
@@ -1690,6 +1849,9 @@ impl App {
             let text_fields = self.runtime.shared_text_field_state();
             let scroll_offsets = self.runtime.shared_scroll_state();
 
+            self.system.refresh();
+            self.last_system_refresh = Instant::now();
+
             self.runtime = Runtime::load_with_state(
                 &self.battery,
                 &self.network,
@@ -1698,6 +1860,7 @@ impl App {
                 &self.volume,
                 &self.datetime,
                 &self.notifications,
+                &self.system,
                 text_fields,
                 scroll_offsets,
             );
@@ -1708,6 +1871,15 @@ impl App {
             eprintln!("[revelation] Configuración recargada.");
             return;
         }
+
+        let now = Instant::now();
+        let system_changed = if now.duration_since(self.last_system_refresh) >= SYSTEM_REFRESH_INTERVAL {
+            self.system.refresh();
+            self.last_system_refresh = now;
+            true
+        } else {
+            false
+        };
 
         if hyprland_changed {
             self.runtime.refresh_hyprland();
@@ -1772,6 +1944,16 @@ impl App {
 
             for index in 0..self.windows.len() {
                 if self.windows[index].cfg.live || self.windows[index].name == "notificationsPopup" {
+                    self.draw_window(index);
+                }
+            }
+
+            self.refresh_popup();
+        }
+
+        if system_changed {
+            for index in 0..self.windows.len() {
+                if self.windows[index].cfg.live {
                     self.draw_window(index);
                 }
             }
@@ -1965,7 +2147,7 @@ impl App {
             cfg,
             node,
             requested: (target_width, target_height),
-            win: Win::new(layer, 0, 0, target_height),
+            win: Win::new(ShellSurface::Layer(layer), 0, 0, target_height),
         });
 
         self.runtime.set_open_menu(Some(name.to_string()));
@@ -1973,7 +2155,7 @@ impl App {
 
     fn close_popup(&mut self) {
         if let Some(popup) = self.popup.as_ref() {
-            let popup_surface = popup.win.layer.wl_surface();
+            let popup_surface = popup.win.shell.wl_surface();
             if self
                 .keyboard_focus
                 .as_ref()
@@ -2001,7 +2183,7 @@ impl App {
 
         let result = paint(
             &mut self.pool,
-            &popup.win.layer,
+            popup.win.shell.wl_surface(),
             popup.node.as_ref(),
             width,
             height,
@@ -2011,6 +2193,7 @@ impl App {
             None,
             None,
             None,
+            true,
         );
 
         popup.win.hits = result.hits;
@@ -2042,8 +2225,10 @@ impl App {
 
             if target != popup.requested {
                 popup.requested = target;
-                popup.win.layer.set_size(target.0, target.1);
-                popup.win.layer.commit();
+                if let ShellSurface::Layer(ref layer) = popup.win.shell {
+                    layer.set_size(target.0, target.1);
+                    layer.commit();
+                }
                 true
             } else {
                 false
@@ -2090,7 +2275,7 @@ impl App {
         let Some(name) = self
             .windows
             .iter()
-            .find(|entry| entry.win.layer.wl_surface() == surface)
+            .find(|entry| entry.win.shell.wl_surface() == surface)
             .map(|entry| entry.name.clone())
         else {
             return false;
@@ -2199,13 +2384,13 @@ impl App {
         if let Some(index) = self
             .windows
             .iter()
-            .position(|entry| entry.win.layer.wl_surface() == surface)
+            .position(|entry| entry.win.shell.wl_surface() == surface)
         {
             Target::Window(index)
         } else if self
             .popup
             .as_ref()
-            .is_some_and(|popup| popup.win.layer.wl_surface() == surface)
+            .is_some_and(|popup| popup.win.shell.wl_surface() == surface)
         {
             Target::Popup
         } else if self
@@ -2220,6 +2405,52 @@ impl App {
     }
 }
 
+impl WindowHandler for App {
+    fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, window: &Window) {
+        let surface = window.wl_surface();
+        let name = self
+            .windows
+            .iter()
+            .find(|entry| entry.win.shell.wl_surface() == surface)
+            .map(|entry| entry.name.clone());
+
+        if let Some(name) = name {
+            self.close_window(&name);
+        }
+    }
+
+    fn configure(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        window: &Window,
+        configure: WindowConfigure,
+        _: u32,
+    ) {
+        let surface = window.wl_surface();
+        let Some(index) = self
+            .windows
+            .iter()
+            .position(|entry| entry.win.shell.wl_surface() == surface)
+        else {
+            return;
+        };
+
+        if let Some(entry) = self.windows.get_mut(index) {
+            let (cfg_w, cfg_h) = configure.new_size;
+            entry.win.width = cfg_w
+                .map(|w| w.get())
+                .unwrap_or_else(|| entry.cfg.width.max(640));
+            entry.win.height = cfg_h
+                .map(|h| h.get())
+                .unwrap_or_else(|| entry.cfg.height.max(400));
+        }
+
+        self.draw_window(index);
+        self.process_window_requests();
+    }
+}
+
 impl LayerShellHandler for App {
     fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
         let surface = layer.wl_surface();
@@ -2227,7 +2458,7 @@ impl LayerShellHandler for App {
         if let Some(index) = self
             .windows
             .iter()
-            .position(|entry| entry.win.layer.wl_surface() == surface)
+            .position(|entry| entry.win.shell.wl_surface() == surface)
         {
             let entry = self.windows.remove(index);
 
@@ -2253,7 +2484,7 @@ impl LayerShellHandler for App {
         let popup_closed = self
             .popup
             .as_ref()
-            .is_some_and(|popup| popup.win.layer.wl_surface() == surface);
+            .is_some_and(|popup| popup.win.shell.wl_surface() == surface);
 
         let catcher_closed = self
             .catcher
@@ -2279,7 +2510,7 @@ impl LayerShellHandler for App {
         if let Some(index) = self
             .windows
             .iter()
-            .position(|entry| entry.win.layer.wl_surface() == surface)
+            .position(|entry| entry.win.shell.wl_surface() == surface)
         {
             if let Some(entry) = self.windows.get_mut(index) {
                 let (new_width, new_height) = configure.new_size;
@@ -2302,7 +2533,7 @@ impl LayerShellHandler for App {
         } else if self
             .popup
             .as_ref()
-            .is_some_and(|popup| popup.win.layer.wl_surface() == surface)
+            .is_some_and(|popup| popup.win.shell.wl_surface() == surface)
         {
             if let Some(popup) = self.popup.as_mut() {
                 popup.win.width = if configure.new_size.0 == 0 {
@@ -2328,7 +2559,7 @@ impl LayerShellHandler for App {
 
             let _ = paint(
                 &mut self.pool,
-                catcher,
+                catcher.wl_surface(),
                 None,
                 width,
                 height,
@@ -2338,6 +2569,7 @@ impl LayerShellHandler for App {
                 None,
                 None,
                 None,
+                true,
             );
         }
     }
@@ -2366,6 +2598,7 @@ impl PointerHandler for App {
     ) {
         let mut dirty_windows = Vec::new();
         let mut popup_dirty = false;
+        let mut popup_scroll_only = false;
 
         for event in events {
             match self.target_of(&event.surface) {
@@ -2416,6 +2649,7 @@ impl PointerHandler for App {
                             dirty_windows.push(index);
                         }
                         popup_dirty = true;
+                        popup_scroll_only = false;
                     } else if let Some((slider_hit, val)) = outcome.slider_change {
                         run_slider_change(&slider_hit, val);
                         self.invalidate_dock();
@@ -2425,6 +2659,7 @@ impl PointerHandler for App {
                             dirty_windows.push(index);
                         }
                         popup_dirty = true;
+                        popup_scroll_only = false;
                     } else if let Some((from_idx, to_idx)) = outcome.reorder {
                         if self.runtime.reorder_dock(from_idx, to_idx) {
                             self.invalidate_dock();
@@ -2440,6 +2675,7 @@ impl PointerHandler for App {
                         }
 
                         popup_dirty = true;
+                        popup_scroll_only = false;
                     }
                 }
 
@@ -2461,24 +2697,24 @@ impl PointerHandler for App {
 
                     if let Some((scroll_id, delta_y)) = outcome.scroll_delta {
                         if self.runtime.scroll_by(&scroll_id, delta_y) {
-                            self.refresh_popup();
                             popup_dirty = true;
+                            popup_scroll_only = true;
                         }
                     } else if let Some((switch_hit, checked)) = outcome.switch_change {
                         run_switch_change(&switch_hit, checked);
                         self.process_menu_requests(None, (0, 0));
                         self.process_window_requests();
                         self.refresh_popup();
-                        popup_dirty = true;
+                        popup_dirty = false;
                     } else if let Some((slider_hit, val)) = outcome.slider_change {
                         run_slider_change(&slider_hit, val);
                         self.process_menu_requests(None, (0, 0));
                         self.process_window_requests();
                         self.refresh_popup();
-                        popup_dirty = true;
+                        popup_dirty = false;
                     } else if let Some(id) = outcome.click {
                         self.activate_popup(id);
-                        popup_dirty = true;
+                        popup_dirty = false;
                     }
                 }
 
@@ -2486,6 +2722,7 @@ impl PointerHandler for App {
                     if let PointerEventKind::Press { .. } = event.kind {
                         self.close_popup();
                         popup_dirty = true;
+                        popup_scroll_only = false;
                     }
                 }
 
@@ -2500,7 +2737,16 @@ impl PointerHandler for App {
         }
 
         if popup_dirty {
-            self.draw_popup();
+            if popup_scroll_only {
+                let has_cached_node = self.popup.as_ref().is_some_and(|p| p.node.is_some());
+                if has_cached_node {
+                    self.draw_popup();
+                } else {
+                    self.refresh_popup();
+                }
+            } else {
+                self.draw_popup();
+            }
         }
     }
 }
@@ -2726,4 +2972,6 @@ delegate_seat!(App);
 delegate_pointer!(App);
 delegate_keyboard!(App);
 delegate_layer!(App);
+delegate_xdg_shell!(App);
+delegate_xdg_window!(App);
 delegate_registry!(App);

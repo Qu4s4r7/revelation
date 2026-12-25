@@ -2064,16 +2064,21 @@ fn draw_scroll_view(
         pm,
         (x, y, sw, sh),
         (ix, iy, iw, ih),
+        content_h,
+        scroll.radius,
         scroll_y,
         ctx,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_scroll_clipped(
     child: &Node,
     pm: &mut Pixmap,
     (vx, vy, vw, vh): (f32, f32, f32, f32),
     (ix, iy, iw, _ih): (f32, f32, f32, f32),
+    content_h: f32,
+    radius: f32,
     scroll_y: f32,
     ctx: &mut DrawCtx,
 ) {
@@ -2098,71 +2103,13 @@ fn draw_scroll_clipped(
         ix - ox,
         iy - oy - scroll_y,
         iw,
-        measure_in(child, Some(iw), None).1,
+        content_h,
         ctx,
     );
 
-    for hit in &mut ctx.hits[start_hits..] {
-        hit.x += ox;
-        hit.y += oy;
+    clamp_hit_rects(ctx, (vx, vy, vw, vh), (ox, oy), start_hits, start_fields, start_sliders, start_switches);
 
-        let x0 = hit.x.max(vx);
-        let y0 = hit.y.max(vy);
-        let x1 = (hit.x + hit.w).min(vx + vw);
-        let y1 = (hit.y + hit.h).min(vy + vh);
-
-        hit.x = x0;
-        hit.y = y0;
-        hit.w = (x1 - x0).max(0.0);
-        hit.h = (y1 - y0).max(0.0);
-    }
-
-    for field in &mut ctx.text_fields[start_fields..] {
-        field.x += ox;
-        field.y += oy;
-
-        let x0 = field.x.max(vx);
-        let y0 = field.y.max(vy);
-        let x1 = (field.x + field.w).min(vx + vw);
-        let y1 = (field.y + field.h).min(vy + vh);
-
-        field.x = x0;
-        field.y = y0;
-        field.w = (x1 - x0).max(0.0);
-        field.h = (y1 - y0).max(0.0);
-    }
-
-    for slider in &mut ctx.sliders[start_sliders..] {
-        slider.x += ox;
-        slider.y += oy;
-
-        let x0 = slider.x.max(vx);
-        let y0 = slider.y.max(vy);
-        let x1 = (slider.x + slider.w).min(vx + vw);
-        let y1 = (slider.y + slider.h).min(vy + vh);
-
-        slider.x = x0;
-        slider.y = y0;
-        slider.w = (x1 - x0).max(0.0);
-        slider.h = (y1 - y0).max(0.0);
-    }
-
-    for sw in &mut ctx.switches[start_switches..] {
-        sw.x += ox;
-        sw.y += oy;
-
-        let x0 = sw.x.max(vx);
-        let y0 = sw.y.max(vy);
-        let x1 = (sw.x + sw.w).min(vx + vw);
-        let y1 = (sw.y + sw.h).min(vy + vh);
-
-        sw.x = x0;
-        sw.y = y0;
-        sw.w = (x1 - x0).max(0.0);
-        sw.h = (y1 - y0).max(0.0);
-    }
-
-    composite_clipped(pm, &layer, (ox, oy, lw, lh), (vx, vy, vw, vh), 0.0);
+    composite_clipped(pm, &layer, (ox, oy, lw, lh), (vx, vy, vw, vh), radius);
 }
 
 // ---------- Clipping de Container ----------
@@ -2197,67 +2144,66 @@ fn draw_clipped(
         ctx,
     );
 
+    clamp_hit_rects(ctx, (bx, by, bw, bh), (ox, oy), start_hits, start_fields, start_sliders, start_switches);
+
+    composite_clipped(pm, &layer, (ox, oy, lw, lh), (bx, by, bw, bh), c.radius);
+}
+
+fn clamp_hit_rects(
+    ctx: &mut DrawCtx,
+    (vx, vy, vw, vh): (f32, f32, f32, f32),
+    (ox, oy): (f32, f32),
+    start_hits: usize,
+    start_fields: usize,
+    start_sliders: usize,
+    start_switches: usize,
+) {
+    let max_x = vx + vw;
+    let max_y = vy + vh;
+
     for hit in &mut ctx.hits[start_hits..] {
         hit.x += ox;
         hit.y += oy;
-
-        let x0 = hit.x.max(bx);
-        let y0 = hit.y.max(by);
-        let x1 = (hit.x + hit.w).min(bx + bw);
-        let y1 = (hit.y + hit.h).min(by + bh);
-
+        let x0 = hit.x.max(vx);
+        let y0 = hit.y.max(vy);
         hit.x = x0;
         hit.y = y0;
-        hit.w = (x1 - x0).max(0.0);
-        hit.h = (y1 - y0).max(0.0);
+        hit.w = (hit.x + hit.w).min(max_x).max(x0) - x0;
+        hit.h = (hit.y + hit.h).min(max_y).max(y0) - y0;
     }
 
     for field in &mut ctx.text_fields[start_fields..] {
         field.x += ox;
         field.y += oy;
-
-        let x0 = field.x.max(bx);
-        let y0 = field.y.max(by);
-        let x1 = (field.x + field.w).min(bx + bw);
-        let y1 = (field.y + field.h).min(by + bh);
-
+        let x0 = field.x.max(vx);
+        let y0 = field.y.max(vy);
         field.x = x0;
         field.y = y0;
-        field.w = (x1 - x0).max(0.0);
-        field.h = (y1 - y0).max(0.0);
+        field.w = (field.x + field.w).min(max_x).max(x0) - x0;
+        field.h = (field.y + field.h).min(max_y).max(y0) - y0;
     }
 
     for slider in &mut ctx.sliders[start_sliders..] {
         slider.x += ox;
         slider.y += oy;
-
-        let x0 = slider.x.max(bx);
-        let y0 = slider.y.max(by);
-        let x1 = (slider.x + slider.w).min(bx + bw);
-        let y1 = (slider.y + slider.h).min(by + bh);
-
+        let x0 = slider.x.max(vx);
+        let y0 = slider.y.max(vy);
         slider.x = x0;
         slider.y = y0;
-        slider.w = (x1 - x0).max(0.0);
-        slider.h = (y1 - y0).max(0.0);
+        slider.w = (slider.x + slider.w).min(max_x).max(x0) - x0;
+        slider.h = (slider.y + slider.h).min(max_y).max(y0) - y0;
     }
 
     for sw in &mut ctx.switches[start_switches..] {
         sw.x += ox;
         sw.y += oy;
-
-        let x0 = sw.x.max(bx);
-        let y0 = sw.y.max(by);
-        let x1 = (sw.x + sw.w).min(bx + bw);
-        let y1 = (sw.y + sw.h).min(by + bh);
-
+        let x0 = sw.x.max(vx);
+        let y0 = sw.y.max(vy);
         sw.x = x0;
         sw.y = y0;
-        sw.w = (x1 - x0).max(0.0);
-        sw.h = (y1 - y0).max(0.0);
+        sw.w = (sw.x + sw.w).min(max_x).max(x0) - x0;
+        sw.h = (sw.y + sw.h).min(max_y).max(y0) - y0;
     }
-
-    composite_clipped(pm, &layer, (ox, oy, lw, lh), (bx, by, bw, bh), c.radius);
 }
 
 fn composite_clipped(
@@ -2268,47 +2214,83 @@ fn composite_clipped(
     radius: f32,
 ) {
     let aligned = bx == ox && by == oy && bw.fract() == 0.0 && bh.fract() == 0.0;
-
-    let mask = if radius > 0.0 || !aligned {
-        Pixmap::new(lw, lh).map(|mut mask| {
-            fill_rounded_rect(
-                &mut mask,
-                bx - ox,
-                by - oy,
-                bw,
-                bh,
-                radius,
-                [255, 255, 255, 255],
-            );
-            mask
-        })
-    } else {
-        None
-    };
-
     let pw = pm.width() as i32;
     let ph = pm.height() as i32;
-
     let src = layer.data();
-    let msk = mask.as_ref().map(|mask| mask.data());
     let dst = pm.data_mut();
+
+    // Camino rápido: recorte rectangular alineado a píxeles sin radio.
+    if radius <= 0.0 && aligned {
+        let start_x = (ox as i32).max(0);
+        let end_x = (ox as i32 + lw as i32).min(pw);
+        if start_x >= end_x {
+            return;
+        }
+        let copy_px = (end_x - start_x) as usize;
+        let src_x_off = (start_x - ox as i32) as usize;
+
+        for ly in 0..lh as i32 {
+            let py = oy as i32 + ly;
+            if py < 0 || py >= ph {
+                continue;
+            }
+            let row_start = (ly as u32 * lw) as usize;
+            let row_src = &src[row_start * 4..(row_start + lw as usize) * 4];
+            if row_src.chunks_exact(4).all(|px| px[3] == 0) {
+                continue;
+            }
+
+            let dst_base = (py as usize * pw as usize + start_x as usize) * 4;
+            let src_base = src_x_off * 4;
+
+            for i in 0..copy_px {
+                let si = src_base + i * 4;
+                let sa = row_src[si + 3] as u32;
+                if sa == 0 {
+                    continue;
+                }
+                let di = dst_base + i * 4;
+                if sa == 255 {
+                    dst[di..di + 4].copy_from_slice(&row_src[si..si + 4]);
+                } else {
+                    let inv = 255 - sa;
+                    for k in 0..3 {
+                        dst[di + k] = (row_src[si + k] as u32 + dst[di + k] as u32 * inv / 255) as u8;
+                    }
+                    dst[di + 3] = (sa + dst[di + 3] as u32 * inv / 255) as u8;
+                }
+            }
+        }
+        return;
+    }
+
+    let mask = Pixmap::new(lw, lh).map(|mut mask| {
+        fill_rounded_rect(
+            &mut mask,
+            bx - ox,
+            by - oy,
+            bw,
+            bh,
+            radius,
+            [255, 255, 255, 255],
+        );
+        mask
+    });
+    let msk = mask.as_ref().map(|m| m.data());
 
     for ly in 0..lh as i32 {
         let py = oy as i32 + ly;
-
         if py < 0 || py >= ph {
             continue;
         }
 
         for lx in 0..lw as i32 {
             let px = ox as i32 + lx;
-
             if px < 0 || px >= pw {
                 continue;
             }
 
             let si = ((ly as u32 * lw + lx as u32) * 4) as usize;
-
             let cov = msk.map_or(255, |m| m[si + 3] as u32);
             let sa = src[si + 3] as u32;
 
@@ -2322,10 +2304,8 @@ fn composite_clipped(
 
             for k in 0..3 {
                 let s = src[si + k] as u32 * cov / 255;
-
                 dst[di + k] = (s + dst[di + k] as u32 * inv / 255) as u8;
             }
-
             dst[di + 3] = (a + dst[di + 3] as u32 * inv / 255) as u8;
         }
     }

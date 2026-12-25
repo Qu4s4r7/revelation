@@ -18,14 +18,26 @@ use crate::services::brightness::{BrightnessService, BrightnessSnapshot};
 use crate::services::datetime::{TimeService, TimeSnapshot};
 use crate::services::network::{NetworkService, NetworkSnapshot};
 use crate::services::notifications::{Notification, NotificationsService, NotificationsSnapshot};
+use crate::services::system::{SystemService, SystemSnapshot};
 use crate::services::volume::{VolumeService, VolumeSnapshot};
 use crate::wayland::hyprland::HyprlandSnapshot;
 use crate::{assets, config, font};
 
 // ---------- Configuración de ventanas ----------
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WindowKind {
+    Layer,
+    Toplevel,
+}
+
 #[derive(Clone, PartialEq)]
 pub struct WindowCfg {
+    pub kind: WindowKind,
+    pub app_id: Option<String>,
+    pub title: Option<String>,
+    pub decorations: bool,
+    pub open: bool,
     pub layer: String,
     pub anchor: String,
     pub output: Option<String>,
@@ -41,6 +53,11 @@ pub struct WindowCfg {
 impl Default for WindowCfg {
     fn default() -> Self {
         Self {
+            kind: WindowKind::Layer,
+            app_id: None,
+            title: None,
+            decorations: true,
+            open: true,
             layer: "top".into(),
             anchor: "top".into(),
             output: None,
@@ -142,6 +159,7 @@ pub struct Runtime {
     volume: VolumeService,
     datetime: TimeService,
     notifications: NotificationsService,
+    system: SystemService,
     applications: Rc<RefCell<ApplicationsService>>,
 
     // Estado compartido y persistente de los TextField.
@@ -149,6 +167,9 @@ pub struct Runtime {
 
     // Estado compartido y persistente de desplazamiento de ScrollView.
     scroll_offsets: Rc<RefCell<HashMap<String, f32>>>,
+
+    // Límite máximo conocido de desplazamiento por ScrollView (para clampear).
+    scroll_max: Rc<RefCell<HashMap<String, f32>>>,
 }
 
 // ---------- Constructores Lua ----------
@@ -182,6 +203,7 @@ end
 Text = node("text")
 Row = node("row")
 Column = node("column")
+Container = node("container")
 Rectangle = node("rectangle")
 Item = node("item")
 Spacer = node("spacer")
@@ -227,6 +249,7 @@ impl Runtime {
         volume: &VolumeService,
         datetime: &TimeService,
         notifications: &NotificationsService,
+        system: &SystemService,
     ) -> Self {
         Self::load_with_text_fields(
             battery,
@@ -236,6 +259,7 @@ impl Runtime {
             volume,
             datetime,
             notifications,
+            system,
             Rc::new(RefCell::new(HashMap::new())),
         )
     }
@@ -249,6 +273,7 @@ impl Runtime {
         volume: &VolumeService,
         datetime: &TimeService,
         notifications: &NotificationsService,
+        system: &SystemService,
         text_fields: Rc<RefCell<HashMap<String, String>>>,
     ) -> Self {
         Self::load_with_state(
@@ -259,6 +284,7 @@ impl Runtime {
             volume,
             datetime,
             notifications,
+            system,
             text_fields,
             Rc::new(RefCell::new(HashMap::new())),
         )
@@ -273,6 +299,7 @@ impl Runtime {
         volume: &VolumeService,
         datetime: &TimeService,
         notifications: &NotificationsService,
+        system: &SystemService,
         text_fields: Rc<RefCell<HashMap<String, String>>>,
         scroll_offsets: Rc<RefCell<HashMap<String, f32>>>,
     ) -> Self {
@@ -284,6 +311,7 @@ impl Runtime {
         let window = Rc::new(RefCell::new(WindowState::default()));
 
         let applications = Rc::new(RefCell::new(ApplicationsService::new()));
+        let scroll_max = Rc::new(RefCell::new(HashMap::new()));
 
         {
             let errors = hyprland.borrow_mut().update_all();
@@ -303,29 +331,44 @@ impl Runtime {
             volume.clone(),
             datetime.clone(),
             notifications.clone(),
+            system.clone(),
             applications.clone(),
             menu.clone(),
             window.clone(),
             text_fields.clone(),
         ) {
-            Ok((windows, popups)) => Runtime {
-                _lua: lua,
-                windows,
-                error: None,
-                popups,
-                menu,
-                window,
-                battery: battery.clone(),
-                network: network.clone(),
-                bluetooth: bluetooth.clone(),
-                brightness: brightness.clone(),
-                volume: volume.clone(),
-                datetime: datetime.clone(),
-                notifications: notifications.clone(),
-                applications,
-                text_fields,
-                scroll_offsets,
-            },
+            Ok((windows, popups)) => {
+                // Inicializa las ventanas abiertas al arrancar según `cfg.open`.
+                {
+                    let mut win_state = window.borrow_mut();
+                    for spec in &windows {
+                        if spec.cfg.open {
+                            win_state.open.insert(spec.name.clone());
+                        }
+                    }
+                }
+
+                Runtime {
+                    _lua: lua,
+                    windows,
+                    error: None,
+                    popups,
+                    menu,
+                    window,
+                    battery: battery.clone(),
+                    network: network.clone(),
+                    bluetooth: bluetooth.clone(),
+                    brightness: brightness.clone(),
+                    volume: volume.clone(),
+                    datetime: datetime.clone(),
+                    notifications: notifications.clone(),
+                    system: system.clone(),
+                    applications,
+                    text_fields,
+                    scroll_offsets,
+                    scroll_max,
+                }
+            }
 
             Err(error) => {
                 eprintln!("[revelation] error en la config:\n{error}");
@@ -349,9 +392,11 @@ impl Runtime {
                     volume: volume.clone(),
                     datetime: datetime.clone(),
                     notifications: notifications.clone(),
+                    system: system.clone(),
                     applications,
                     text_fields,
                     scroll_offsets,
+                    scroll_max,
                 }
             }
         }
@@ -365,14 +410,38 @@ impl Runtime {
         self.scroll_offsets.clone()
     }
 
+    pub fn set_scroll_max(&self, id: &str, max_y: f32) {
+        let clamped_max = max_y.max(0.0);
+        self.scroll_max
+            .borrow_mut()
+            .insert(id.to_string(), clamped_max);
+
+        let mut offsets = self.scroll_offsets.borrow_mut();
+        if let Some(current) = offsets.get_mut(id) {
+            if *current > clamped_max {
+                *current = clamped_max;
+            }
+        }
+    }
+
+    pub fn sync_node_state(&self, node: &mut Node) {
+        sync_text_field_values(node, &self.text_fields);
+        sync_scroll_offsets(node, &self.scroll_offsets);
+    }
+
     pub fn scroll_by(&self, id: &str, delta_y: f32) -> bool {
         if delta_y.abs() <= f32::EPSILON {
             return false;
         }
 
+        let max_y = self.scroll_max.borrow().get(id).copied();
         let mut map = self.scroll_offsets.borrow_mut();
         let current = map.get(id).copied().unwrap_or(0.0);
-        let next = (current + delta_y).max(0.0);
+
+        let mut next = (current + delta_y).max(0.0);
+        if let Some(max_y) = max_y {
+            next = next.min(max_y);
+        }
 
         if (next - current).abs() <= f32::EPSILON {
             return false;
@@ -419,6 +488,7 @@ impl Runtime {
         volume: VolumeService,
         datetime: TimeService,
         notifications: NotificationsService,
+        system: SystemService,
         applications: Rc<RefCell<ApplicationsService>>,
         menu: Rc<RefCell<MenuState>>,
         window: Rc<RefCell<WindowState>>,
@@ -446,6 +516,7 @@ impl Runtime {
         register_volume(lua, volume)?;
         register_datetime(lua, datetime)?;
         register_notifications(lua, notifications)?;
+        register_system(lua, system)?;
         register_applications(lua, applications)?;
         register_menu(lua, menu)?;
         register_window(lua, window)?;
@@ -652,6 +723,16 @@ impl Runtime {
         }
     }
 
+    fn sync_system(&self) {
+        if let Ok(api) = self._lua.globals().get::<Table>("System") {
+            let snapshot = self.system.snapshot();
+
+            if let Err(error) = update_system_table(&self._lua, &api, &snapshot) {
+                eprintln!("[revelation:system] {error}");
+            }
+        }
+    }
+
     fn run_render(
         &self,
         kind: &str,
@@ -666,6 +747,7 @@ impl Runtime {
         self.sync_volume();
         self.sync_time();
         self.sync_notifications();
+        self.sync_system();
 
         let output_val = match output {
             Some(out) => match self._lua.create_string(out) {
@@ -682,9 +764,7 @@ impl Runtime {
             .and_then(|table| parse_node(&table))
         {
             Ok(mut node) => {
-                sync_text_field_values(&mut node, &self.text_fields);
-                sync_scroll_offsets(&mut node, &self.scroll_offsets);
-
+                self.sync_node_state(&mut node);
                 node
             }
 
@@ -745,6 +825,59 @@ impl Runtime {
     pub fn is_window_open(&self, name: &str) -> bool {
         self.window.borrow().open.contains(name)
     }
+}
+
+// ---------- API Sistema ----------
+
+fn register_system(lua: &Lua, service: SystemService) -> mlua::Result<()> {
+    let api = lua.create_table()?;
+
+    update_system_table(lua, &api, &service.snapshot())?;
+
+    {
+        let service = service.clone();
+        let api_table = api.clone();
+
+        let update = lua.create_function(move |lua, ()| {
+            let snapshot = service.snapshot();
+            update_system_table(lua, &api_table, &snapshot)?;
+            Ok(true)
+        })?;
+
+        api.set("update", update)?;
+    }
+
+    {
+        let service = service.clone();
+        let api_table = api.clone();
+
+        let refresh = lua.create_function(move |lua, ()| {
+            service.refresh();
+            let snapshot = service.snapshot();
+            update_system_table(lua, &api_table, &snapshot)?;
+            Ok(true)
+        })?;
+
+        api.set("refresh", refresh)?;
+    }
+
+    lua.globals().set("System", api)?;
+
+    Ok(())
+}
+
+fn update_system_table(_lua: &Lua, table: &Table, snapshot: &SystemSnapshot) -> mlua::Result<()> {
+    table.set("model", snapshot.model.as_str())?;
+    table.set("serial", snapshot.serial.as_str())?;
+    table.set("osName", snapshot.os_name.as_str())?;
+    table.set("kernel", snapshot.kernel.as_str())?;
+    table.set("desktop", snapshot.desktop.as_str())?;
+    table.set("cpuModel", snapshot.cpu_model.as_str())?;
+    table.set("gpuModel", snapshot.gpu_model.as_str())?;
+    table.set("memoryTotalGb", snapshot.memory_total_gb)?;
+    table.set("memoryUsedGb", snapshot.memory_used_gb)?;
+    table.set("uptimeSeconds", snapshot.uptime_seconds)?;
+    Ok(())
 }
 
 // ---------- Estado persistente de TextField y ScrollView ----------
@@ -2202,10 +2335,58 @@ fn register_window(lua: &Lua, state: Rc<RefCell<WindowState>>) -> mlua::Result<(
 
 // ---------- Configuración de ventanas ----------
 
+fn parse_window_kind(w: &Table) -> mlua::Result<WindowKind> {
+    if let Some(is_toplevel) = w
+        .get::<Option<bool>>("toplevel")?
+        .or(w.get::<Option<bool>>("xdg_toplevel")?)
+        .or(w.get::<Option<bool>>("xdgToplevel")?)
+    {
+        if is_toplevel {
+            return Ok(WindowKind::Toplevel);
+        }
+    }
+
+    if let Some(kind) = opt_str(w, "kind")? {
+        match kind.trim().to_lowercase().as_str() {
+            "toplevel" | "xdg_toplevel" | "xdg-toplevel" | "window" | "normal" => {
+                return Ok(WindowKind::Toplevel);
+            }
+            "layer" | "layer_shell" | "layer-shell" => {
+                return Ok(WindowKind::Layer);
+            }
+            other => {
+                return Err(mlua::Error::runtime(format!(
+                    "window.kind: valor desconocido `{other}` (usa \"layer\" o \"toplevel\")"
+                )));
+            }
+        }
+    }
+
+    Ok(WindowKind::Layer)
+}
+
 fn parse_window(w: Option<&Table>, name: &str) -> mlua::Result<WindowCfg> {
     let mut window = WindowCfg::default();
 
     if let Some(w) = w {
+        window.kind = parse_window_kind(w)?;
+
+        window.app_id = opt_str(w, "app_id")?
+            .or(opt_str(w, "appId")?)
+            .or_else(|| {
+                if window.kind == WindowKind::Toplevel {
+                    Some(format!("revelation-{name}"))
+                } else {
+                    None
+                }
+            });
+
+        window.title = opt_str(w, "title")?;
+
+        if let Some(v) = w.get::<Option<bool>>("decorations")? {
+            window.decorations = v;
+        }
+
         if let Some(v) = w.get::<Option<String>>("layer")? {
             window.layer = v;
         }
@@ -2249,7 +2430,23 @@ fn parse_window(w: Option<&Table>, name: &str) -> mlua::Result<WindowCfg> {
         }
     }
 
-    window.live = window.layer != "background" && name != "background";
+    if window.kind == WindowKind::Toplevel {
+        window.exclusive = false;
+        window.interactive = true;
+        window.open = false;
+    }
+
+    if let Some(w) = w {
+        if let Some(v) = w
+            .get::<Option<bool>>("open")?
+            .or(w.get::<Option<bool>>("visible")?)
+        {
+            window.open = v;
+        }
+    }
+
+    window.live =
+        window.kind == WindowKind::Toplevel || (window.layer != "background" && name != "background");
 
     if let Some(w) = w {
         if let Some(v) = w.get::<Option<bool>>("live")? {
@@ -2409,6 +2606,22 @@ fn parse_spacing(t: &Table, key: &str) -> mlua::Result<ui::Spacing> {
         _ => Err(mlua::Error::runtime(format!(
             "{key}: se esperaba un número o una tabla con top, right, bottom y left"
         ))),
+    }
+}
+
+fn parse_button_padding(t: &Table) -> mlua::Result<f32> {
+    match t.get::<Value>("padding")? {
+        Value::Nil => Ok(8.0),
+        Value::Integer(v) => Ok(v as f32),
+        Value::Number(v) => Ok(v as f32),
+        Value::Table(sides) => {
+            let top = sides.get::<Option<f32>>("top")?.unwrap_or(0.0);
+            let bottom = sides.get::<Option<f32>>("bottom")?.unwrap_or(0.0);
+            let left = sides.get::<Option<f32>>("left")?.unwrap_or(0.0);
+            let right = sides.get::<Option<f32>>("right")?.unwrap_or(0.0);
+            Ok(((top + bottom) * 0.5).max((left + right) * 0.5))
+        }
+        _ => Ok(8.0),
     }
 }
 
@@ -2637,6 +2850,14 @@ fn parse_container(t: &Table, kind: Kind, allow_background: bool) -> mlua::Resul
     }))
 }
 
+fn parse_container_kind(s: Option<String>) -> Kind {
+    match s.as_deref() {
+        Some("row") => Kind::Row,
+        Some("stack") | Some("rectangle") => Kind::Stack,
+        _ => Kind::Column,
+    }
+}
+
 // ---------- Button ----------
 
 fn parse_button(t: &Table) -> mlua::Result<Node> {
@@ -2682,7 +2903,7 @@ fn parse_button(t: &Table) -> mlua::Result<Node> {
         icon_size: opt_f32(t, "icon_size")?.unwrap_or(16.0),
         width,
         height,
-        padding: opt_f32(t, "padding")?.unwrap_or(8.0),
+        padding: parse_button_padding(t)?,
         text_align: parse_button_text_align(opt_str(t, "text_align")?.or(opt_str(t, "align")?)),
         radius: opt_f32(t, "radius")?.unwrap_or(8.0),
         color: opt_color(t, &["color"])?.unwrap_or([255, 255, 255, 26]),
@@ -3039,6 +3260,10 @@ fn parse_node_kind(t: &Table) -> mlua::Result<Node> {
 
         "row" => parse_container(t, Kind::Row, true),
         "column" => parse_container(t, Kind::Column, true),
+        "container" => {
+            let kind = parse_container_kind(opt_str(t, "kind")?);
+            parse_container(t, kind, true)
+        }
         "rectangle" => parse_container(t, Kind::Stack, true),
         "item" => parse_container(t, Kind::Stack, false),
 
