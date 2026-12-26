@@ -195,6 +195,7 @@ pub struct TextField {
     pub id: String,
     pub value: String,
     pub placeholder: String,
+    pub password: bool,
     pub width: Dim,
     pub height: Dim,
     pub size: f32,
@@ -755,6 +756,10 @@ fn safe_svg_size(path: &Path, w: Option<f32>, h: Option<f32>) -> (f32, f32) {
     svg::size_for(path, w, h)
 }
 
+fn masked_text(value: &str) -> String {
+    "•".repeat(value.chars().count())
+}
+
 // ---------- Medición ----------
 
 struct ButtonLayout {
@@ -1007,13 +1012,15 @@ pub fn measure_in(node: &Node, aw: Option<f32>, ah: Option<f32>) -> (f32, f32) {
         }
 
         Node::TextField(field) => {
-            let text = if field.value.is_empty() {
-                &field.placeholder
+            let display = if field.value.is_empty() {
+                field.placeholder.clone()
+            } else if field.password {
+                masked_text(&field.value)
             } else {
-                &field.value
+                field.value.clone()
             };
 
-            let measured = font::measure(text, field.size);
+            let measured = font::measure(&display, field.size);
 
             (
                 resolve(field.width, aw, measured.0 + field.padding * 2.0),
@@ -1791,10 +1798,18 @@ fn draw_text_field(
     }
 
     let is_placeholder = field.value.is_empty();
-    let text = if is_placeholder {
-        &field.placeholder
+    let masked = if !is_placeholder && field.password {
+        Some(masked_text(&field.value))
     } else {
-        &field.value
+        None
+    };
+
+    let text = if is_placeholder {
+        field.placeholder.as_str()
+    } else if let Some(ref m) = masked {
+        m.as_str()
+    } else {
+        field.value.as_str()
     };
 
     let color = if is_placeholder {
@@ -2107,7 +2122,15 @@ fn draw_scroll_clipped(
         ctx,
     );
 
-    clamp_hit_rects(ctx, (vx, vy, vw, vh), (ox, oy), start_hits, start_fields, start_sliders, start_switches);
+    clamp_hit_rects(
+        ctx,
+        (vx, vy, vw, vh),
+        (ox, oy),
+        start_hits,
+        start_fields,
+        start_sliders,
+        start_switches,
+    );
 
     composite_clipped(pm, &layer, (ox, oy, lw, lh), (vx, vy, vw, vh), radius);
 }
@@ -2144,7 +2167,15 @@ fn draw_clipped(
         ctx,
     );
 
-    clamp_hit_rects(ctx, (bx, by, bw, bh), (ox, oy), start_hits, start_fields, start_sliders, start_switches);
+    clamp_hit_rects(
+        ctx,
+        (bx, by, bw, bh),
+        (ox, oy),
+        start_hits,
+        start_fields,
+        start_sliders,
+        start_switches,
+    );
 
     composite_clipped(pm, &layer, (ox, oy, lw, lh), (bx, by, bw, bh), c.radius);
 }
@@ -2219,7 +2250,6 @@ fn composite_clipped(
     let src = layer.data();
     let dst = pm.data_mut();
 
-    // Camino rápido: recorte rectangular alineado a píxeles sin radio.
     if radius <= 0.0 && aligned {
         let start_x = (ox as i32).max(0);
         let end_x = (ox as i32 + lw as i32).min(pw);
@@ -2255,7 +2285,8 @@ fn composite_clipped(
                 } else {
                     let inv = 255 - sa;
                     for k in 0..3 {
-                        dst[di + k] = (row_src[si + k] as u32 + dst[di + k] as u32 * inv / 255) as u8;
+                        dst[di + k] =
+                            (row_src[si + k] as u32 + dst[di + k] as u32 * inv / 255) as u8;
                     }
                     dst[di + 3] = (sa + dst[di + 3] as u32 * inv / 255) as u8;
                 }
@@ -2648,17 +2679,31 @@ fn stroke_rounded_rect(
     color: [u8; 4],
     thickness: f32,
 ) {
-    if w <= 0.0 || h <= 0.0 || thickness <= 0.0 {
+    if w <= 0.0 || h <= 0.0 || thickness <= 0.0 || color[3] == 0 {
         return;
     }
 
-    let t = thickness.min(w / 2.0).min(h / 2.0);
+    let t = thickness.min(w * 0.5).min(h * 0.5);
+    let r = radius.min(w * 0.5).min(h * 0.5).max(0.0);
+    let inset = t * 0.5;
+    let sw = (w - t).max(0.5);
+    let sh = (h - t).max(0.5);
+    let sr = (r - inset).max(0.0);
 
-    fill_rounded_rect(pm, x, y, w, t, radius, color);
+    let path = if sr > 0.0 {
+        rounded_rect(x + inset, y + inset, sw, sh, sr)
+    } else if let Some(rect) = Rect::from_xywh(x + inset, y + inset, sw, sh) {
+        PathBuilder::from_rect(rect)
+    } else {
+        return;
+    };
 
-    fill_rounded_rect(pm, x, y + h - t, w, t, radius, color);
+    let mut paint = Paint::default();
+    paint.set_color_rgba8(color[0], color[1], color[2], color[3]);
+    paint.anti_alias = true;
 
-    fill_rounded_rect(pm, x, y + t, t, (h - t * 2.0).max(0.0), 0.0, color);
+    let mut stroke = Stroke::default();
+    stroke.width = t;
 
-    fill_rounded_rect(pm, x + w - t, y + t, t, (h - t * 2.0).max(0.0), 0.0, color);
+    pm.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
 }

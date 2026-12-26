@@ -1,3 +1,4 @@
+
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -16,6 +17,7 @@ use crate::services::battery::{BatteryService, BatterySnapshot};
 use crate::services::bluetooth::{BluetoothDevice, BluetoothService, BluetoothSnapshot};
 use crate::services::brightness::{BrightnessService, BrightnessSnapshot};
 use crate::services::datetime::{TimeService, TimeSnapshot};
+use crate::services::lock::{LockAction, LockService, LockSnapshot};
 use crate::services::network::{NetworkService, NetworkSnapshot};
 use crate::services::notifications::{Notification, NotificationsService, NotificationsSnapshot};
 use crate::services::system::{SystemService, SystemSnapshot};
@@ -29,6 +31,7 @@ use crate::{assets, config, font};
 pub enum WindowKind {
     Layer,
     Toplevel,
+    Lock,
 }
 
 #[derive(Clone, PartialEq)]
@@ -143,6 +146,15 @@ pub struct WindowState {
     open: HashSet<String>,
 }
 
+// ---------- Solicitudes de Lock ----------
+
+#[derive(Clone, Debug)]
+pub enum LockRequest {
+    Lock,
+    Unlock,
+    Submit { id: String, action: LockAction },
+}
+
 // ---------- Runtime ----------
 
 pub struct Runtime {
@@ -152,6 +164,7 @@ pub struct Runtime {
     popups: Vec<PopupSpec>,
     menu: Rc<RefCell<MenuState>>,
     window: Rc<RefCell<WindowState>>,
+    lock_requests: Rc<RefCell<Vec<LockRequest>>>,
     battery: BatteryService,
     network: NetworkService,
     bluetooth: BluetoothService,
@@ -160,10 +173,14 @@ pub struct Runtime {
     datetime: TimeService,
     notifications: NotificationsService,
     system: SystemService,
+    lock: LockService,
     applications: Rc<RefCell<ApplicationsService>>,
 
-    // Estado compartido y persistente de los TextField.
+    // Estado compartido y persistente de los TextField normales.
     text_fields: Rc<RefCell<HashMap<String, String>>>,
+
+    // Campos marcados como password (aislados de Input.get).
+    password_field_ids: Rc<RefCell<HashSet<String>>>,
 
     // Estado compartido y persistente de desplazamiento de ScrollView.
     scroll_offsets: Rc<RefCell<HashMap<String, f32>>>,
@@ -171,8 +188,6 @@ pub struct Runtime {
     // Límite máximo conocido de desplazamiento por ScrollView (para clampear).
     scroll_max: Rc<RefCell<HashMap<String, f32>>>,
 }
-
-// ---------- Constructores Lua ----------
 
 const PRELUDE: &str = r#"
 local function node(kind)
@@ -250,6 +265,7 @@ impl Runtime {
         datetime: &TimeService,
         notifications: &NotificationsService,
         system: &SystemService,
+        lock: &LockService,
     ) -> Self {
         Self::load_with_text_fields(
             battery,
@@ -260,6 +276,7 @@ impl Runtime {
             datetime,
             notifications,
             system,
+            lock,
             Rc::new(RefCell::new(HashMap::new())),
         )
     }
@@ -274,6 +291,7 @@ impl Runtime {
         datetime: &TimeService,
         notifications: &NotificationsService,
         system: &SystemService,
+        lock: &LockService,
         text_fields: Rc<RefCell<HashMap<String, String>>>,
     ) -> Self {
         Self::load_with_state(
@@ -285,6 +303,7 @@ impl Runtime {
             datetime,
             notifications,
             system,
+            lock,
             text_fields,
             Rc::new(RefCell::new(HashMap::new())),
         )
@@ -300,6 +319,7 @@ impl Runtime {
         datetime: &TimeService,
         notifications: &NotificationsService,
         system: &SystemService,
+        lock: &LockService,
         text_fields: Rc<RefCell<HashMap<String, String>>>,
         scroll_offsets: Rc<RefCell<HashMap<String, f32>>>,
     ) -> Self {
@@ -309,6 +329,8 @@ impl Runtime {
 
         let menu = Rc::new(RefCell::new(MenuState::default()));
         let window = Rc::new(RefCell::new(WindowState::default()));
+        let lock_requests = Rc::new(RefCell::new(Vec::new()));
+        let password_field_ids = Rc::new(RefCell::new(HashSet::new()));
 
         let applications = Rc::new(RefCell::new(ApplicationsService::new()));
         let scroll_max = Rc::new(RefCell::new(HashMap::new()));
@@ -332,13 +354,15 @@ impl Runtime {
             datetime.clone(),
             notifications.clone(),
             system.clone(),
+            lock.clone(),
             applications.clone(),
             menu.clone(),
             window.clone(),
+            lock_requests.clone(),
             text_fields.clone(),
+            password_field_ids.clone(),
         ) {
             Ok((windows, popups)) => {
-                // Inicializa las ventanas abiertas al arrancar según `cfg.open`.
                 {
                     let mut win_state = window.borrow_mut();
                     for spec in &windows {
@@ -355,6 +379,7 @@ impl Runtime {
                     popups,
                     menu,
                     window,
+                    lock_requests,
                     battery: battery.clone(),
                     network: network.clone(),
                     bluetooth: bluetooth.clone(),
@@ -363,8 +388,10 @@ impl Runtime {
                     datetime: datetime.clone(),
                     notifications: notifications.clone(),
                     system: system.clone(),
+                    lock: lock.clone(),
                     applications,
                     text_fields,
+                    password_field_ids,
                     scroll_offsets,
                     scroll_max,
                 }
@@ -385,6 +412,7 @@ impl Runtime {
                     popups: Vec::new(),
                     menu,
                     window,
+                    lock_requests,
                     battery: battery.clone(),
                     network: network.clone(),
                     bluetooth: bluetooth.clone(),
@@ -393,8 +421,10 @@ impl Runtime {
                     datetime: datetime.clone(),
                     notifications: notifications.clone(),
                     system: system.clone(),
+                    lock: lock.clone(),
                     applications,
                     text_fields,
+                    password_field_ids,
                     scroll_offsets,
                     scroll_max,
                 }
@@ -408,6 +438,14 @@ impl Runtime {
 
     pub fn shared_scroll_state(&self) -> Rc<RefCell<HashMap<String, f32>>> {
         self.scroll_offsets.clone()
+    }
+
+    pub fn take_lock_requests(&self) -> Vec<LockRequest> {
+        std::mem::take(&mut self.lock_requests.borrow_mut())
+    }
+
+    pub fn is_password_field(&self, id: &str) -> bool {
+        self.password_field_ids.borrow().contains(id)
     }
 
     pub fn set_scroll_max(&self, id: &str, max_y: f32) {
@@ -425,7 +463,7 @@ impl Runtime {
     }
 
     pub fn sync_node_state(&self, node: &mut Node) {
-        sync_text_field_values(node, &self.text_fields);
+        sync_text_field_values(node, &self.text_fields, &self.password_field_ids);
         sync_scroll_offsets(node, &self.scroll_offsets);
     }
 
@@ -489,10 +527,13 @@ impl Runtime {
         datetime: TimeService,
         notifications: NotificationsService,
         system: SystemService,
+        lock: LockService,
         applications: Rc<RefCell<ApplicationsService>>,
         menu: Rc<RefCell<MenuState>>,
         window: Rc<RefCell<WindowState>>,
+        lock_requests: Rc<RefCell<Vec<LockRequest>>>,
         text_fields: Rc<RefCell<HashMap<String, String>>>,
+        password_field_ids: Rc<RefCell<HashSet<String>>>,
     ) -> mlua::Result<(Vec<WindowSpec>, Vec<PopupSpec>)> {
         let dir = config::dir();
         let d = dir.to_string_lossy();
@@ -517,10 +558,11 @@ impl Runtime {
         register_datetime(lua, datetime)?;
         register_notifications(lua, notifications)?;
         register_system(lua, system)?;
+        register_lock(lua, lock, lock_requests, text_fields.clone(), password_field_ids.clone())?;
         register_applications(lua, applications)?;
         register_menu(lua, menu)?;
         register_window(lua, window)?;
-        register_input(lua, text_fields)?;
+        register_input(lua, text_fields, password_field_ids)?;
 
         let path = dir.join("revelation.lua");
 
@@ -604,9 +646,9 @@ impl Runtime {
     }
 
     pub fn clear_text_field(&self, id: &str) {
-        self.text_fields
-            .borrow_mut()
-            .insert(id.to_string(), String::new());
+        if let Some(mut existing) = self.text_fields.borrow_mut().remove(id) {
+            unsafe { existing.as_bytes_mut() }.fill(0);
+        }
     }
 
     pub fn handle_window_key(&self, name: &str, key: &str) -> bool {
@@ -733,6 +775,16 @@ impl Runtime {
         }
     }
 
+    fn sync_lock(&self) {
+        if let Ok(api) = self._lua.globals().get::<Table>("Lock") {
+            let snapshot = self.lock.snapshot();
+
+            if let Err(error) = update_lock_table(&self._lua, &api, &snapshot) {
+                eprintln!("[revelation:lock] {error}");
+            }
+        }
+    }
+
     fn run_render(
         &self,
         kind: &str,
@@ -748,6 +800,7 @@ impl Runtime {
         self.sync_time();
         self.sync_notifications();
         self.sync_system();
+        self.sync_lock();
 
         let output_val = match output {
             Some(out) => match self._lua.create_string(out) {
@@ -827,6 +880,131 @@ impl Runtime {
     }
 }
 
+// ---------- API Bloqueo ----------
+
+fn register_lock(
+    lua: &Lua,
+    service: LockService,
+    requests: Rc<RefCell<Vec<LockRequest>>>,
+    text_fields: Rc<RefCell<HashMap<String, String>>>,
+    password_field_ids: Rc<RefCell<HashSet<String>>>,
+) -> mlua::Result<()> {
+    let api = lua.create_table()?;
+
+    update_lock_table(lua, &api, &service.snapshot())?;
+
+    {
+        let service = service.clone();
+        let api_table = api.clone();
+
+        let update = lua.create_function(move |lua, ()| {
+            let snapshot = service.snapshot();
+            update_lock_table(lua, &api_table, &snapshot)?;
+            Ok(true)
+        })?;
+
+        api.set("update", update)?;
+    }
+
+    {
+        let service = service.clone();
+        let api_table = api.clone();
+
+        let snapshot_fn = lua.create_function(move |lua, ()| {
+            let snapshot = service.snapshot();
+            update_lock_table(lua, &api_table, &snapshot)?;
+            let t = lua.create_table()?;
+            t.set("locked", snapshot.locked)?;
+            t.set("verifying", snapshot.verifying)?;
+            t.set("failed", snapshot.failed)?;
+            t.set("error", snapshot.error.as_str())?;
+            t.set("attempts", snapshot.attempts)?;
+            Ok(t)
+        })?;
+
+        api.set("snapshot", snapshot_fn)?;
+    }
+
+    {
+        let service = service.clone();
+        let requests = requests.clone();
+        let lock_fn = lua.create_function(move |_, ()| {
+            service.lock();
+            requests.borrow_mut().push(LockRequest::Lock);
+            Ok(true)
+        })?;
+        api.set("lock", lock_fn)?;
+    }
+
+    {
+        let service = service.clone();
+        let requests = requests.clone();
+        let submit_fn = lua.create_function(
+            move |_, (password_or_id, action): (String, Option<String>)| {
+                let act = match action.as_deref() {
+                    Some("suspend") => LockAction::Suspend,
+                    Some("reboot") => LockAction::Reboot,
+                    Some("poweroff") => LockAction::PowerOff,
+                    _ => LockAction::Unlock,
+                };
+
+                let is_field_id = password_field_ids.borrow().contains(&password_or_id);
+                let mut secret = if is_field_id {
+                    text_fields
+                        .borrow_mut()
+                        .remove(&password_or_id)
+                        .unwrap_or_default()
+                } else {
+                    password_or_id.clone()
+                };
+
+                let submitted = std::mem::take(&mut secret);
+                unsafe { secret.as_bytes_mut() }.fill(0);
+
+                service.submit_password(submitted, act.clone());
+                requests.borrow_mut().push(LockRequest::Submit {
+                    id: password_or_id,
+                    action: act,
+                });
+                Ok(true)
+            },
+        )?;
+        api.set("submit", submit_fn)?;
+    }
+
+    {
+        let service = service.clone();
+        let requests = requests.clone();
+        let action_fn = lua.create_function(move |_, action: String| {
+            let act = match action.as_str() {
+                "suspend" => LockAction::Suspend,
+                "reboot" => LockAction::Reboot,
+                "poweroff" => LockAction::PowerOff,
+                _ => LockAction::Unlock,
+            };
+            service.execute_action(act.clone());
+            if matches!(act, LockAction::Unlock) {
+                requests.borrow_mut().push(LockRequest::Unlock);
+            }
+            Ok(true)
+        })?;
+        api.set("action", action_fn)?;
+    }
+
+    lua.globals().set("Lock", api)?;
+
+    Ok(())
+}
+
+fn update_lock_table(_lua: &Lua, table: &Table, snapshot: &LockSnapshot) -> mlua::Result<()> {
+    table.set("locked", snapshot.locked)?;
+    table.set("verifying", snapshot.verifying)?;
+    table.set("failed", snapshot.failed)?;
+    table.set("error", snapshot.error.as_str())?;
+    table.set("attempts", snapshot.attempts)?;
+    Ok(())
+}
+
 // ---------- API Sistema ----------
 
 fn register_system(lua: &Lua, service: SystemService) -> mlua::Result<()> {
@@ -882,9 +1060,17 @@ fn update_system_table(_lua: &Lua, table: &Table, snapshot: &SystemSnapshot) -> 
 
 // ---------- Estado persistente de TextField y ScrollView ----------
 
-fn sync_text_field_values(node: &mut Node, values: &Rc<RefCell<HashMap<String, String>>>) {
+fn sync_text_field_values(
+    node: &mut Node,
+    values: &Rc<RefCell<HashMap<String, String>>>,
+    password_ids: &Rc<RefCell<HashSet<String>>>,
+) {
     match node {
         Node::TextField(field) => {
+            if field.password {
+                password_ids.borrow_mut().insert(field.id.clone());
+            }
+
             let value = {
                 let mut values = values.borrow_mut();
 
@@ -899,28 +1085,28 @@ fn sync_text_field_values(node: &mut Node, values: &Rc<RefCell<HashMap<String, S
 
         Node::Container(container) => {
             for child in &mut container.children {
-                sync_text_field_values(child, values);
+                sync_text_field_values(child, values, password_ids);
             }
         }
 
         Node::Button(button) => {
             for child in &mut button.children {
-                sync_text_field_values(child, values);
+                sync_text_field_values(child, values, password_ids);
             }
         }
 
         Node::Grid(grid) => {
             for child in &mut grid.children {
-                sync_text_field_values(child, values);
+                sync_text_field_values(child, values, password_ids);
             }
         }
 
         Node::ScrollView(scroll) => {
-            sync_text_field_values(&mut scroll.child, values);
+            sync_text_field_values(&mut scroll.child, values, password_ids);
         }
 
         Node::Absolute(absolute) => {
-            sync_text_field_values(&mut absolute.node, values);
+            sync_text_field_values(&mut absolute.node, values, password_ids);
         }
 
         _ => {}
@@ -1248,13 +1434,21 @@ fn update_notifications_table(
 
 // ---------- API Input de Lua ----------
 
-fn register_input(lua: &Lua, values: Rc<RefCell<HashMap<String, String>>>) -> mlua::Result<()> {
+fn register_input(
+    lua: &Lua,
+    values: Rc<RefCell<HashMap<String, String>>>,
+    password_ids: Rc<RefCell<HashSet<String>>>,
+) -> mlua::Result<()> {
     let api = lua.create_table()?;
 
     {
         let values = values.clone();
+        let password_ids = password_ids.clone();
 
         let function = lua.create_function(move |_, id: String| {
+            if password_ids.borrow().contains(&id) {
+                return Ok(String::new());
+            }
             Ok(values.borrow().get(&id).cloned().unwrap_or_default())
         })?;
 
@@ -1276,7 +1470,9 @@ fn register_input(lua: &Lua, values: Rc<RefCell<HashMap<String, String>>>) -> ml
         let values = values.clone();
 
         let function = lua.create_function(move |_, id: String| {
-            values.borrow_mut().insert(id, String::new());
+            if let Some(mut existing) = values.borrow_mut().remove(&id) {
+                unsafe { existing.as_bytes_mut() }.fill(0);
+            }
             Ok(true)
         })?;
 
@@ -1651,6 +1847,8 @@ fn register_network(lua: &Lua, service: NetworkService) -> mlua::Result<()> {
     }
 
     {
+        let service = service.clone();
+
         let function = lua.create_function(move |_, uuid: String| {
             service.connect_saved(&uuid).map_err(mlua::Error::runtime)?;
 
@@ -2354,9 +2552,12 @@ fn parse_window_kind(w: &Table) -> mlua::Result<WindowKind> {
             "layer" | "layer_shell" | "layer-shell" => {
                 return Ok(WindowKind::Layer);
             }
+            "lock" | "session-lock" | "session_lock" | "ext-session-lock" => {
+                return Ok(WindowKind::Lock);
+            }
             other => {
                 return Err(mlua::Error::runtime(format!(
-                    "window.kind: valor desconocido `{other}` (usa \"layer\" o \"toplevel\")"
+                    "window.kind: valor desconocido `{other}` (usa \"layer\", \"toplevel\" o \"lock\")"
                 )));
             }
         }
@@ -2434,6 +2635,10 @@ fn parse_window(w: Option<&Table>, name: &str) -> mlua::Result<WindowCfg> {
         window.exclusive = false;
         window.interactive = true;
         window.open = false;
+    } else if window.kind == WindowKind::Lock {
+        window.exclusive = true;
+        window.interactive = true;
+        window.open = false;
     }
 
     if let Some(w) = w {
@@ -2445,8 +2650,9 @@ fn parse_window(w: Option<&Table>, name: &str) -> mlua::Result<WindowCfg> {
         }
     }
 
-    window.live =
-        window.kind == WindowKind::Toplevel || (window.layer != "background" && name != "background");
+    window.live = window.kind == WindowKind::Toplevel
+        || window.kind == WindowKind::Lock
+        || (window.layer != "background" && name != "background");
 
     if let Some(w) = w {
         if let Some(v) = w.get::<Option<bool>>("live")? {
@@ -3041,6 +3247,10 @@ fn parse_text_field(t: &Table) -> mlua::Result<Node> {
 
     let value = opt_str(t, "value")?.unwrap_or_default();
     let placeholder = opt_str(t, "placeholder")?.unwrap_or_default();
+    let password = t
+        .get::<Option<bool>>("password")?
+        .or(t.get::<Option<bool>>("masked")?)
+        .unwrap_or(false);
 
     let background = opt_color(t, &["background", "color"])?.unwrap_or([30, 30, 30, 255]);
 
@@ -3059,6 +3269,7 @@ fn parse_text_field(t: &Table) -> mlua::Result<Node> {
         id: opt_str(t, "id")?.unwrap_or_else(|| "text-field".into()),
         value,
         placeholder,
+        password,
         width,
         height,
         size: opt_f32(t, "size")?.unwrap_or(16.0),

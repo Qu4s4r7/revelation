@@ -7,3 +7,4 @@ pub mod bluetooth;
 pub mod datetime;
 pub mod notifications;
 pub mod volume;
+pub mod lock;

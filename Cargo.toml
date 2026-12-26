@@ -15,6 +15,8 @@ tiny-skia = "0.12.0"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 chrono = "0.4.45"
 ureq = { version = "2", features = ["json"] }
+pam-client = "0.5"
+zeroize = "1.8"
 
 [features]
 default = ["weather"]

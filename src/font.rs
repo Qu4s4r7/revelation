@@ -5,14 +5,22 @@ use std::sync::{Mutex, OnceLock};
 use fontdue::{Font, FontSettings};
 use tiny_skia::Pixmap;
 
-static FONT_CACHE: OnceLock<Mutex<HashMap<String, Font>>> = OnceLock::new();
+static FONT_CACHE: OnceLock<Mutex<HashMap<String, Option<Font>>>> = OnceLock::new();
 
-fn cache() -> &'static Mutex<HashMap<String, Font>> {
+fn cache() -> &'static Mutex<HashMap<String, Option<Font>>> {
     FONT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn font_key(family: &str, weight: u16, italic: bool) -> String {
     format!("{}:{}:{}", family, weight, italic)
+}
+
+fn try_font_from_bytes(bytes: &[u8], collection_index: u32) -> Option<Font> {
+    let settings = FontSettings {
+        collection_index,
+        ..FontSettings::default()
+    };
+    Font::from_bytes(bytes, settings).ok()
 }
 
 fn load_font(family: &str, weight: u16, italic: bool) -> Option<Font> {
@@ -40,33 +48,39 @@ fn load_font(family: &str, weight: u16, italic: bool) -> Option<Font> {
     let mut lines = result.lines();
 
     let path = lines.next()?.trim();
-
     if path.is_empty() {
         return None;
     }
 
-    let collection_index = lines
+    let raw_index = lines
         .next()
         .and_then(|index| index.trim().parse::<u32>().ok())
         .unwrap_or(0);
 
+    // Fontconfig a veces codifica instancias variables en valores altos (p. ej. 0x70000).
+    let collection_index = if raw_index >= 0x10000 { 0 } else { raw_index };
+
     let bytes = std::fs::read(path).ok()?;
 
-    let settings = FontSettings {
-        collection_index,
-        ..FontSettings::default()
-    };
+    if let Some(font) = try_font_from_bytes(&bytes, collection_index) {
+        return Some(font);
+    }
 
-    match Font::from_bytes(bytes, settings) {
-        Ok(font) => Some(font),
-        Err(error) => {
+    if collection_index != 0 {
+        if let Some(font) = try_font_from_bytes(&bytes, 0) {
             eprintln!(
-                "[revelation:font] No se pudo cargar {} (índice {}): {}",
-                path, collection_index, error
+                "[revelation:font] Fallback a índice 0 para {} (reportaba {})",
+                path, raw_index
             );
-            None
+            return Some(font);
         }
     }
+
+    eprintln!(
+        "[revelation:font] No se pudo cargar {} (índice {})",
+        path, raw_index
+    );
+    None
 }
 
 /// Ejecuta una operación utilizando la fuente solicitada.
@@ -75,12 +89,11 @@ fn with_font<R>(family: &str, weight: u16, italic: bool, f: impl FnOnce(&Font) -
 
     let mut fonts = cache().lock().ok()?;
 
-    if !fonts.contains_key(&key) {
-        let font = load_font(family, weight, italic)?;
-        fonts.insert(key.clone(), font);
-    }
+    let entry = fonts
+        .entry(key)
+        .or_insert_with(|| load_font(family, weight, italic));
 
-    fonts.get(&key).map(f)
+    entry.as_ref().map(f)
 }
 
 /// Altura de línea de la fuente.

@@ -1,0 +1,17 @@
+<svg width="256" height="256" id="svg2424" viewBox="40 50 176 158" xmlns="http://www.w3.org/2000/svg">
+  
+  <defs id="defs2426" />
+  <g id="layer1">
+    <g id="g2424" style="fill:#ede8db;fill-opacity:1;fill-rule:evenodd;stroke:none">
+      
+      <path d="M 40,76 L 58,82 L 58,170 Q 86,182 116,198 L 116,208 Q 82,194 40,180 Z" id="book-left-cover-attached" />
+      
+      <path d="M 66,54 Q 96,62 122,82 L 122,184 Q 96,170 66,160 L 66,120 L 84,136 L 84,152 Q 100,160 108,166 L 108,92 Q 96,84 84,80 L 84,122 L 66,106 Z" id="book-left-inner" />
+
+      
+      <path d="M 190,54 Q 160,62 134,82 L 134,184 Q 160,170 190,160 L 190,120 L 172,136 L 172,152 Q 156,160 148,166 L 148,92 Q 160,84 172,80 L 172,122 L 190,106 Z" id="book-right-inner" />
+      
+      <path d="M 216,76 L 198,82 L 198,170 Q 170,182 140,198 L 140,208 Q 174,194 216,180 Z" id="book-right-cover-attached" />
+    </g>
+  </g>
+</svg>

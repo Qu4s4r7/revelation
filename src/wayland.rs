@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, Region},
     delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_pointer,
-    delegate_registry, delegate_seat, delegate_shm, delegate_xdg_shell, delegate_xdg_window,
+    delegate_registry, delegate_seat, delegate_session_lock, delegate_shm, delegate_xdg_shell,
+    delegate_xdg_window,
     output::{OutputHandler, OutputState},
     reexports::client::{
         Connection, Dispatch, Proxy, QueueHandle,
@@ -23,6 +24,10 @@ use smithay_client_toolkit::{
         Capability, SeatHandler, SeatState,
         keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers},
         pointer::{PointerEvent, PointerEventKind, PointerHandler},
+    },
+    session_lock::{
+        SessionLock, SessionLockHandler, SessionLockState, SessionLockSurface,
+        SessionLockSurfaceConfigure,
     },
     shell::{
         WaylandSurface,
@@ -46,6 +51,7 @@ use crate::services::battery::BatteryService;
 use crate::services::bluetooth::BluetoothService;
 use crate::services::brightness::BrightnessService;
 use crate::services::datetime::TimeService;
+use crate::services::lock::LockService;
 use crate::services::network::NetworkService;
 use crate::services::notifications::NotificationsService;
 use crate::services::system::SystemService;
@@ -65,6 +71,7 @@ type Rect4 = (f32, f32, f32, f32);
 enum ShellSurface {
     Layer(LayerSurface),
     Toplevel(Window),
+    Lock(SessionLockSurface),
 }
 
 impl ShellSurface {
@@ -72,6 +79,7 @@ impl ShellSurface {
         match self {
             Self::Layer(layer) => layer.wl_surface(),
             Self::Toplevel(win) => win.wl_surface(),
+            Self::Lock(lock_surf) => lock_surf.wl_surface(),
         }
     }
 
@@ -79,6 +87,7 @@ impl ShellSurface {
         match self {
             Self::Layer(layer) => layer.commit(),
             Self::Toplevel(win) => win.commit(),
+            Self::Lock(lock_surf) => lock_surf.wl_surface().commit(),
         }
     }
 
@@ -91,6 +100,11 @@ impl ShellSurface {
             }
             Self::Toplevel(win) => {
                 drop(win);
+            }
+            Self::Lock(lock_surf) => {
+                let surface = lock_surf.wl_surface().clone();
+                drop(lock_surf);
+                surface.destroy();
             }
         }
     }
@@ -422,6 +436,9 @@ struct App {
     compositor: CompositorState,
     xdg_shell: XdgShell,
     layer_shell: LayerShell,
+    session_lock_state: SessionLockState,
+    session_lock: Option<SessionLock>,
+    session_locked: bool,
     qh: QueueHandle<App>,
 
     windows: Vec<WindowEntry>,
@@ -438,6 +455,7 @@ struct App {
     datetime: TimeService,
     notifications: NotificationsService,
     system: SystemService,
+    lock: LockService,
     last_system_refresh: Instant,
 
     reload: Arc<AtomicBool>,
@@ -447,6 +465,7 @@ struct App {
     bluetooth_dirty: Arc<AtomicBool>,
     volume_dirty: Arc<AtomicBool>,
     notifications_dirty: Arc<AtomicBool>,
+    lock_dirty: Arc<AtomicBool>,
     key_repeat: Arc<KeyRepeatState>,
 
     pointer: Option<wl_pointer::WlPointer>,
@@ -503,6 +522,29 @@ fn matches_output_cfg(cfg: &WindowCfg, output_name: Option<&str>) -> bool {
     match cfg.output.as_deref() {
         None | Some("") | Some("*") | Some("all") => true,
         Some(target) => output_name.is_some_and(|name| name == target),
+    }
+}
+
+fn create_lock_window(
+    compositor: &CompositorState,
+    session_lock: &SessionLock,
+    qh: &QueueHandle<App>,
+    name: &str,
+    cfg: &WindowCfg,
+    output: &wl_output::WlOutput,
+    output_name: Option<String>,
+) -> WindowEntry {
+    let surface = compositor.create_surface(qh);
+    let lock_surface = session_lock.create_lock_surface(surface, output, qh);
+
+    WindowEntry {
+        name: name.to_string(),
+        output_id: Some(output.id()),
+        output_name,
+        cfg: cfg.clone(),
+        win: Win::new(ShellSurface::Lock(lock_surface), 0, 0, cfg.height),
+        node: None,
+        node_cached: false,
     }
 }
 
@@ -612,7 +654,7 @@ fn popup_anchor(s: &str) -> Anchor {
 }
 
 fn exclusive_zone(cfg: &WindowCfg) -> i32 {
-    if cfg.kind == WindowKind::Toplevel {
+    if cfg.kind == WindowKind::Toplevel || cfg.kind == WindowKind::Lock {
         return 0;
     }
 
@@ -1106,6 +1148,7 @@ pub fn run() {
     let compositor = CompositorState::bind(&globals, &qh).unwrap();
     let xdg_shell = XdgShell::bind(&globals, &qh).expect("No se encontró xdg-shell");
     let layer_shell = LayerShell::bind(&globals, &qh).expect("No se encontró wlr-layer-shell");
+    let session_lock_state = SessionLockState::new(&globals, &qh);
     let shm = Shm::bind(&globals, &qh).unwrap();
 
     let battery = BatteryService::start();
@@ -1116,6 +1159,7 @@ pub fn run() {
     let datetime = TimeService::start();
     let notifications = NotificationsService::start();
     let system = SystemService::start();
+    let lock = LockService::start();
 
     let runtime = Runtime::load(
         &battery,
@@ -1126,6 +1170,7 @@ pub fn run() {
         &datetime,
         &notifications,
         &system,
+        &lock,
     );
 
     let output_state = OutputState::new(&globals, &qh);
@@ -1133,7 +1178,11 @@ pub fn run() {
 
     let outputs: Vec<wl_output::WlOutput> = output_state.outputs().collect();
     for spec in runtime.windows() {
-        if spec.name == "notificationsPopup" || spec.name == "launcher" || !spec.cfg.open {
+        if spec.cfg.kind == WindowKind::Lock
+            || spec.name == "notificationsPopup"
+            || spec.name == "launcher"
+            || !spec.cfg.open
+        {
             continue;
         }
         if spec.cfg.kind == WindowKind::Toplevel {
@@ -1188,6 +1237,7 @@ pub fn run() {
     let bluetooth_dirty = Arc::new(AtomicBool::new(false));
     let volume_dirty = Arc::new(AtomicBool::new(false));
     let notifications_dirty = Arc::new(AtomicBool::new(false));
+    let lock_dirty = Arc::new(AtomicBool::new(false));
     let repeat_pending = Arc::new(AtomicBool::new(false));
     let key_repeat = Arc::new(KeyRepeatState::new(repeat_pending.clone()));
 
@@ -1200,6 +1250,9 @@ pub fn run() {
         compositor,
         xdg_shell,
         layer_shell,
+        session_lock_state,
+        session_lock: None,
+        session_locked: false,
         qh: qh.clone(),
         windows,
         popup: None,
@@ -1213,6 +1266,7 @@ pub fn run() {
         datetime,
         notifications,
         system,
+        lock,
         last_system_refresh: Instant::now(),
         reload: reload.clone(),
         hyprland_dirty: hyprland_dirty.clone(),
@@ -1221,6 +1275,7 @@ pub fn run() {
         bluetooth_dirty: bluetooth_dirty.clone(),
         volume_dirty: volume_dirty.clone(),
         notifications_dirty: notifications_dirty.clone(),
+        lock_dirty: lock_dirty.clone(),
         key_repeat: key_repeat.clone(),
         pointer: None,
         keyboard: None,
@@ -1298,6 +1353,20 @@ pub fn run() {
             wake_wayland(&conn_notifications, &qh_notifications);
         }
     });
+
+    let conn_lock = conn.clone();
+    let qh_lock = qh.clone();
+    let lock_dirty_listener = lock_dirty.clone();
+
+    app.lock.set_on_change(move || {
+        if !lock_dirty_listener.swap(true, Ordering::SeqCst) {
+            wake_wayland(&conn_lock, &qh_lock);
+        }
+    });
+
+    if app.lock.snapshot().locked {
+        app.engage_session_lock();
+    }
 
     loop {
         if let Err(error) = event_queue.blocking_dispatch(&mut app) {
@@ -1398,15 +1467,128 @@ impl App {
         entry.win.shell.destroy();
     }
 
+    fn engage_session_lock(&mut self) {
+        if self.session_lock.is_some() {
+            return;
+        }
+
+        let Some((lock_name, lock_cfg)) = self
+            .runtime
+            .windows()
+            .iter()
+            .find(|spec| spec.cfg.kind == WindowKind::Lock)
+            .map(|spec| (spec.name.clone(), spec.cfg.clone()))
+        else {
+            eprintln!("[revelation:lock] No hay ninguna ventana configurada con `kind = \"lock\"`.");
+            return;
+        };
+
+        self.close_popup();
+
+        match self.session_lock_state.lock(&self.qh) {
+            Ok(session_lock) => {
+                let outputs: Vec<wl_output::WlOutput> = self.output_state.outputs().collect();
+
+                for out in &outputs {
+                    let out_name = output_name_of(&self.output_state, out);
+                    if matches_output_cfg(&lock_cfg, out_name.as_deref()) {
+                        let entry = create_lock_window(
+                            &self.compositor,
+                            &session_lock,
+                            &self.qh,
+                            &lock_name,
+                            &lock_cfg,
+                            out,
+                            out_name,
+                        );
+                        self.windows.push(entry);
+                    }
+                }
+
+                self.session_lock = Some(session_lock);
+                self.session_locked = false;
+                self.runtime.set_window_open(&lock_name, true);
+            }
+            Err(error) => {
+                eprintln!("[revelation:lock] No se pudo adquirir ext-session-lock-v1: {error}");
+            }
+        }
+    }
+
+    fn release_session_lock(&mut self) {
+        let mut lock_names = Vec::new();
+        let mut kept = Vec::with_capacity(self.windows.len());
+
+        for entry in self.windows.drain(..) {
+            if entry.cfg.kind == WindowKind::Lock {
+                if !lock_names.contains(&entry.name) {
+                    lock_names.push(entry.name.clone());
+                }
+                let surface = entry.win.shell.wl_surface();
+                if self
+                    .keyboard_focus
+                    .as_ref()
+                    .is_some_and(|focused| focused == surface)
+                {
+                    self.keyboard_focus = None;
+                }
+                Self::destroy_window_entry(entry);
+            } else {
+                kept.push(entry);
+            }
+        }
+        self.windows = kept;
+
+        if let Some(session_lock) = self.session_lock.take() {
+            session_lock.unlock();
+        }
+        self.session_locked = false;
+        self.key_repeat.stop();
+
+        for name in lock_names {
+            self.runtime.set_window_open(&name, false);
+        }
+    }
+
     fn ensure_windows_for_output(&mut self, output: &wl_output::WlOutput) {
         let out_id = output.id();
         let out_name = output_name_of(&self.output_state, output);
+
+        if let Some(ref session_lock) = self.session_lock {
+            let lock_specs: Vec<(String, WindowCfg)> = self
+                .runtime
+                .windows()
+                .iter()
+                .filter(|spec| spec.cfg.kind == WindowKind::Lock)
+                .filter(|spec| matches_output_cfg(&spec.cfg, out_name.as_deref()))
+                .filter(|spec| {
+                    !self.windows.iter().any(|entry| {
+                        entry.name == spec.name && entry.output_id.as_ref() == Some(&out_id)
+                    })
+                })
+                .map(|spec| (spec.name.clone(), spec.cfg.clone()))
+                .collect();
+
+            for (name, cfg) in lock_specs {
+                let entry = create_lock_window(
+                    &self.compositor,
+                    session_lock,
+                    &self.qh,
+                    &name,
+                    &cfg,
+                    output,
+                    out_name.clone(),
+                );
+                self.runtime.set_window_open(&entry.name, true);
+                self.windows.push(entry);
+            }
+        }
 
         let specs: Vec<(String, WindowCfg)> = self
             .runtime
             .windows()
             .iter()
-            .filter(|spec| spec.cfg.kind != WindowKind::Toplevel)
+            .filter(|spec| spec.cfg.kind == WindowKind::Layer)
             .filter(|spec| {
                 spec.cfg.open && spec.name != "notificationsPopup" && spec.name != "launcher"
             })
@@ -1425,7 +1607,7 @@ impl App {
 
         let mut kept = Vec::with_capacity(self.windows.len());
         for entry in self.windows.drain(..) {
-            if entry.cfg.kind == WindowKind::Toplevel || entry.output_id.is_some() {
+            if entry.cfg.kind != WindowKind::Layer || entry.output_id.is_some() {
                 kept.push(entry);
             } else {
                 Self::destroy_window_entry(entry);
@@ -1556,6 +1738,25 @@ impl App {
     }
 
     fn open_window(&mut self, name: &str) {
+        let Some(spec_kind) = self
+            .runtime
+            .windows()
+            .iter()
+            .find(|spec| spec.name == name)
+            .map(|spec| spec.cfg.kind)
+        else {
+            eprintln!("[revelation] No existe una ventana llamada `{name}`.");
+            return;
+        };
+
+        if spec_kind == WindowKind::Lock {
+            if !self.lock.snapshot().locked {
+                self.lock.lock();
+            }
+            self.engage_session_lock();
+            return;
+        }
+
         if self.windows.iter().any(|entry| entry.name == name) {
             self.runtime.set_window_open(name, true);
             for index in 0..self.windows.len() {
@@ -1567,7 +1768,6 @@ impl App {
         }
 
         let Some(spec) = self.runtime.windows().iter().find(|spec| spec.name == name) else {
-            eprintln!("[revelation] No existe una ventana llamada `{name}`.");
             return;
         };
 
@@ -1623,6 +1823,16 @@ impl App {
     }
 
     fn close_window(&mut self, name: &str) {
+        let is_lock = self
+            .windows
+            .iter()
+            .any(|entry| entry.name == name && entry.cfg.kind == WindowKind::Lock);
+
+        if is_lock {
+            self.release_session_lock();
+            return;
+        }
+
         let removed: Vec<WindowEntry> = {
             let mut kept = Vec::with_capacity(self.windows.len());
             let mut out = Vec::new();
@@ -1689,6 +1899,29 @@ impl App {
             else {
                 continue;
             };
+
+            if spec.cfg.kind == WindowKind::Lock {
+                // Mantiene las superficies ext-session-lock activas durante hot-reload.
+                let mut moved = false;
+                let mut remaining = Vec::with_capacity(old.len());
+                for mut e in old.drain(..) {
+                    if e.name == spec.name && e.cfg.kind == WindowKind::Lock {
+                        e.cfg = spec.cfg.clone();
+                        e.win.reset_pointer();
+                        e.node = None;
+                        e.node_cached = false;
+                        self.windows.push(e);
+                        moved = true;
+                    } else {
+                        remaining.push(e);
+                    }
+                }
+                old = remaining;
+                if moved {
+                    self.runtime.set_window_open(&spec.name, true);
+                }
+                continue;
+            }
 
             if spec.cfg.kind == WindowKind::Toplevel {
                 let entry = match old.iter().position(|e| e.name == spec.name) {
@@ -1820,6 +2053,21 @@ impl App {
         }
     }
 
+    fn sync_lock_session_state(&mut self) {
+        let locked = self.lock.snapshot().locked;
+        if locked && self.session_lock.is_none() {
+            self.engage_session_lock();
+        } else if !locked && self.session_lock.is_some() {
+            self.release_session_lock();
+            self.draw_windows();
+        }
+        for index in 0..self.windows.len() {
+            if self.windows[index].cfg.kind == WindowKind::Lock || self.windows[index].cfg.live {
+                self.draw_window(index);
+            }
+        }
+    }
+
     fn process_pending_updates(&mut self) {
         if let Some(repeat_event) = self.key_repeat.take_pending_event() {
             self.process_key_event(repeat_event, false);
@@ -1833,6 +2081,11 @@ impl App {
         let bluetooth_changed = self.bluetooth_dirty.swap(false, Ordering::SeqCst);
         let volume_changed = self.volume_dirty.swap(false, Ordering::SeqCst);
         let notifications_changed = self.notifications_dirty.swap(false, Ordering::SeqCst);
+        let lock_changed = self.lock_dirty.swap(false, Ordering::SeqCst);
+
+        if lock_changed {
+            self.sync_lock_session_state();
+        }
 
         if self.reload.swap(false, Ordering::SeqCst) {
             self.key_repeat.stop();
@@ -1861,6 +2114,7 @@ impl App {
                 &self.datetime,
                 &self.notifications,
                 &self.system,
+                &self.lock,
                 text_fields,
                 scroll_offsets,
             );
@@ -1934,7 +2188,7 @@ impl App {
             self.refresh_popup();
         }
 
-        if notifications_changed {
+        if notifications_changed && self.session_lock.is_none() {
             let has_toasts = !self.notifications.snapshot().toasts.is_empty();
             if has_toasts {
                 self.open_window("notificationsPopup");
@@ -1979,6 +2233,7 @@ impl App {
 
         self.process_menu_requests(Some((hit.x, hit.y, hit.w, hit.h)), size);
         self.process_window_requests();
+        self.sync_lock_session_state();
     }
 
     fn focused_text_field(&self) -> Option<(bool, usize, String)> {
@@ -2063,14 +2318,16 @@ impl App {
         for request in self.runtime.take_menu_requests() {
             match request {
                 MenuRequest::Open(name) => {
-                    self.open_popup(&name, attach, origin_size);
+                    if self.session_lock.is_none() {
+                        self.open_popup(&name, attach, origin_size);
+                    }
                 }
                 MenuRequest::Close => self.close_popup(),
                 MenuRequest::Toggle(name) => {
                     let is_open = self.popup.as_ref().is_some_and(|popup| popup.name == name);
                     if is_open {
                         self.close_popup();
-                    } else {
+                    } else if self.session_lock.is_none() {
                         self.open_popup(&name, attach, origin_size);
                     }
                 }
@@ -2079,6 +2336,10 @@ impl App {
     }
 
     fn open_popup(&mut self, name: &str, attach: Option<Rect4>, origin_size: (u32, u32)) {
+        if self.session_lock.is_some() {
+            return;
+        }
+
         if self.popup.as_ref().is_some_and(|popup| popup.name == name) {
             return;
         }
@@ -2257,6 +2518,7 @@ impl App {
 
         self.process_menu_requests(None, (0, 0));
         self.process_window_requests();
+        self.sync_lock_session_state();
 
         let still_open = self.popup.as_ref().is_some_and(|popup| popup.name == name);
 
@@ -2285,6 +2547,7 @@ impl App {
 
         if handled {
             self.process_window_requests();
+            self.sync_lock_session_state();
             self.invalidate_dock();
 
             for index in 0..self.windows.len() {
@@ -2402,6 +2665,61 @@ impl App {
         } else {
             Target::Other
         }
+    }
+}
+
+impl SessionLockHandler for App {
+    fn locked(&mut self, _: &Connection, _: &QueueHandle<Self>, _: SessionLock) {
+        self.session_locked = true;
+    }
+
+    fn finished(&mut self, _: &Connection, _: &QueueHandle<Self>, _: SessionLock) {
+        self.session_lock = None;
+        self.session_locked = false;
+
+        let mut lock_names = Vec::new();
+        let mut kept = Vec::with_capacity(self.windows.len());
+        for entry in self.windows.drain(..) {
+            if entry.cfg.kind == WindowKind::Lock {
+                if !lock_names.contains(&entry.name) {
+                    lock_names.push(entry.name.clone());
+                }
+                Self::destroy_window_entry(entry);
+            } else {
+                kept.push(entry);
+            }
+        }
+        self.windows = kept;
+
+        for name in lock_names {
+            self.runtime.set_window_open(&name, false);
+        }
+    }
+
+    fn configure(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        lock_surface: SessionLockSurface,
+        configure: SessionLockSurfaceConfigure,
+        _: u32,
+    ) {
+        let surface = lock_surface.wl_surface();
+        let Some(index) = self
+            .windows
+            .iter()
+            .position(|entry| entry.win.shell.wl_surface() == surface)
+        else {
+            return;
+        };
+
+        if let Some(entry) = self.windows.get_mut(index) {
+            let (new_w, new_h) = configure.new_size;
+            entry.win.width = new_w.max(1);
+            entry.win.height = new_h.max(1);
+        }
+
+        self.draw_window(index);
     }
 }
 
@@ -2645,6 +2963,7 @@ impl PointerHandler for App {
                         self.invalidate_dock();
                         self.process_menu_requests(None, (0, 0));
                         self.process_window_requests();
+                        self.sync_lock_session_state();
                         if !dirty_windows.contains(&index) && self.windows.get(index).is_some() {
                             dirty_windows.push(index);
                         }
@@ -2655,6 +2974,7 @@ impl PointerHandler for App {
                         self.invalidate_dock();
                         self.process_menu_requests(None, (0, 0));
                         self.process_window_requests();
+                        self.sync_lock_session_state();
                         if !dirty_windows.contains(&index) && self.windows.get(index).is_some() {
                             dirty_windows.push(index);
                         }
@@ -2704,12 +3024,14 @@ impl PointerHandler for App {
                         run_switch_change(&switch_hit, checked);
                         self.process_menu_requests(None, (0, 0));
                         self.process_window_requests();
+                        self.sync_lock_session_state();
                         self.refresh_popup();
                         popup_dirty = false;
                     } else if let Some((slider_hit, val)) = outcome.slider_change {
                         run_slider_change(&slider_hit, val);
                         self.process_menu_requests(None, (0, 0));
                         self.process_window_requests();
+                        self.sync_lock_session_state();
                         self.refresh_popup();
                         popup_dirty = false;
                     } else if let Some(id) = outcome.click {
@@ -2972,6 +3294,7 @@ delegate_seat!(App);
 delegate_pointer!(App);
 delegate_keyboard!(App);
 delegate_layer!(App);
+delegate_session_lock!(App);
 delegate_xdg_shell!(App);
 delegate_xdg_window!(App);
 delegate_registry!(App);
